@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Login — MOAUM Navigator</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}" />
+  <style>
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #fafafa 0%, #f0fdf4 50%, #eff6ff 100%);
+      padding: 1rem;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 2.5rem 2rem;
+      box-shadow: var(--shadow-md);
+    }
+    .login-brand {
+      text-align: center;
+      margin-bottom: 2rem;
+    }
+    .login-brand h1 {
+      font-family: var(--font-head);
+      font-size: 1.35rem;
+      font-weight: 800;
+      margin-top: .75rem;
+    }
+    .login-brand p { font-size: .875rem; color: var(--text-3); margin-top: .25rem; }
+    .login-error {
+      background: #fef2f2;
+      color: #dc2626;
+      padding: .625rem .875rem;
+      border-radius: var(--radius-sm);
+      font-size: .875rem;
+      margin-bottom: 1rem;
+    }
+    .login-form .form-group { margin-bottom: 1.25rem; }
+    .login-form .btn-primary { width: 100%; justify-content: center; margin-top: .5rem; }
+    .login-back { display: block; text-align: center; margin-top: 1.5rem; font-size: .875rem; color: var(--text-3); }
+    .login-back:hover { color: var(--green); }
+  </style>
+</head>
+<body>
+  <div class="login-card">
+    <div class="login-brand">
+      <img src="{{ url_for('static', filename='logo.png') }}" alt="MOAUM" width="48" height="48" style="border-radius:10px;" />
+      <h1>Admin Dashboard</h1>
+      <p>Moses Orshio Adasu University</p>
+    </div>
+    {% if error %}
+    <div class="login-error">{{ error }}</div>
+    {% endif %}
+    <form class="login-form" method="POST" action="{{ url_for('admin_login') }}">
+      <div class="form-group">
+        <label class="form-label" for="password">Admin Password</label>
+        <input type="password" id="password" name="password" class="form-input" placeholder="Enter admin password" required autofocus />
+      </div>
+      <button type="submit" class="btn-primary">Sign In</button>
+    </form>
+    <a href="/" class="login-back">← Back to Campus Navigator</a>
+  </div>
+</body>
+</html>
