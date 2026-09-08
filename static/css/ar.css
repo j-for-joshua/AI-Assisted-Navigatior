@@ -1,0 +1,50 @@
+.ar-hud {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 999;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 16px;
+  pointer-events: none;
+}
+
+.ar-back-btn {
+  pointer-events: auto;
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--glass-border);
+  color: #ffffff;
+  font-family: var(--font-body);
+  font-size: .85rem;
+  font-weight: 600;
+  padding: .6rem 1rem;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+
+.ar-target-info {
+  pointer-events: auto;
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  padding: .7rem 1rem;
+  box-shadow: var(--shadow);
+  text-align: right;
+}
+
+.ar-target-name {
+  font-family: var(--font-head);
+  font-weight: 700;
+  font-size: .9rem;
+  color: #ffffff;
+}
+
+.ar-target-dist {
+  font-family: var(--font-body);
+  font-size: .78rem;
+  color: #ffffffb3;
+  margin-top: 2px;
+}

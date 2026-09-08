@@ -110,6 +110,21 @@ function parseMarkdown(text) {
     .replace(/\n/g, '<br>');
 }
 
+function getUserLocation() {
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        resolve({
+          lat: position.coords.latitude,
+          lng: position.coords.longitude
+        });
+      },
+      (error) => {
+        reject(error);
+      }
+    );
+  });
+}
 // Send regular query
 async function sendQuery(query) {
   if (!query.trim()) return;
@@ -117,52 +132,44 @@ async function sendQuery(query) {
   sendBtn.disabled = true;
   addMessage('user', parseMarkdown(query));
   addTyping();
+  let coords = null;
 
   try {
-    const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          query, 
-          history: chatHistory,
-          weather: `${weatherTemp}, ${weatherDesc}`
-        }),
-    });
-    const data = await res.json();
-    removeTyping();
-    chatHistory.push({ role: 'user', text: query });
-    chatHistory.push({ role: 'model', text: data.response });
-    if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+    coords = await getUserLocation();
+  } catch (err) {
+    coords = null;
+  }
 
+  try {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: query,
+        lat: coords ? coords.lat : null,
+        lng: coords ? coords.lng : null,
+        history: chatHistory,
+        weather: document.getElementById('weatherTemp')?.textContent || null
+      })
+    });
+    const data = await response.json();
+    removeTyping();
+    
     if (data.error) {
       addMessage('bot', 'Something went wrong. Please try again.');
       return;
     }
 
+    chatHistory.push({ role: 'user', text: query });
+    chatHistory.push({ role: 'model', text: data.response });
+    if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+    
     currentBuilding = data.building;
     const actions = [];
     if (data.redirect && data.map_url) {
       actions.push({
         label: 'View on Map',
         onClick: () => window.location.href = data.map_url
-      });
-    }
-    if (data.building) {
-      actions.push({
-        label: 'Get Directions',
-        onClick: () => {
-          navigator.geolocation.getCurrentPosition(
-            (position) => {
-              const lat = position.coords.latitude;
-              const lng = position.coords.longitude;
-              window.location.href =
-                `/map?highlight=${data.building.id}&fromlat=${lat}&fromlng=${lng}`;
-            },
-            (error) => {
-              alert('Please allow location access to get directions.');
-            }
-          );
-        }
       });
     }
 
@@ -184,15 +191,12 @@ sendBtn.addEventListener('click', async () => {
   if (selectedFile) {
     // Handle file upload
     sendBtn.disabled = true;
-    sendBtn.textContent = 'Uploading...';
 
     try {
       const formData = new FormData();
 
       if (selectedFile.type.includes('pdf')) {
         formData.append('pdf', selectedFile);
-      } else if (selectedFile.type.includes('image')) {
-        formData.append('image', selectedFile);
       } else {
         const text = await selectedFile.text();
         formData.append('text', text);
@@ -209,7 +213,14 @@ sendBtn.addEventListener('click', async () => {
 
       if (data.success) {
         const msg = `Success: ${data.message}`;
-        addMessage('bot', msg);
+        addMessage('bot', msg, [
+          {
+            label: 'Plan My Day',
+            onClick: (e) => {
+              e.target.disabled = true;
+              planMyDay(); }
+          }
+        ]);
       } else {
         addMessage('bot', `Error: ${data.error}`);
       }
@@ -218,13 +229,65 @@ sendBtn.addEventListener('click', async () => {
       addMessage('bot', 'Upload failed. Try again.');
     } finally {
       sendBtn.disabled = false;
-      sendBtn.textContent = 'Send';
     }
   } else if (query) {
     // Handle regular chat
     sendQuery(query);
   }
 });
+
+async function planMyDay() {
+  addTyping();
+  try {
+    const response = await fetch('/api/routes/plan-day');
+    const data = await response.json();
+    removeTyping();
+
+    if (data.message) {
+      addMessage('bot', data.message);
+      chatHistory.push({ role: 'model', text: data.message });
+      if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+      return;
+    }
+
+    let summary = `Here's your day: ${data.stops.length} stop(s), ` +
+      `${data.route.total_walk_minutes} min total walking (${data.route.total_distance_meters}m). ` +
+      `Roughly ${data.total_steps.toLocaleString()} steps, ${data.total_calories} calories.`;
+
+    if (data.skipped.length) {
+      const names = data.skipped.map(s => s.course_code).join(', ');
+      summary += ` Couldn't locate: ${names}.`;
+    }
+
+    if (data.breaks.length) {
+      data.breaks.forEach(b => {
+        summary += `\n\nYou've got a ${b.gap_minutes}-min break after ${b.after_course}.`;
+        if (b.nearest_facility) {
+          summary += ` ${b.nearest_facility.name} is nearby — tap View on Map to locate it.`;
+        }
+      });
+    }
+
+    const actions = [
+      {
+        label: 'View on Map',
+        onClick: () => {
+          // pass stop building IDs to the map page
+          const ids = data.stops.map(s => s.building_id).join(',');
+          window.location.href = `/map?stops=${ids}`;
+        }
+      }
+    ];
+
+    addMessage('bot', summary, actions);
+    chatHistory.push({ role: 'model', text: summary });
+    if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+  } catch (error) {
+    console.error('Plan my day error:', error);
+    removeTyping();
+    addMessage('bot', 'Could not build your day plan. Try again.');
+  }
+}
 
 chatInput.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -248,7 +311,7 @@ if (inputBtn) {
   inputBtn.addEventListener('click', () => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*,.pdf,.txt';
+    input.accept = '.pdf,.txt';
     input.onchange = (e) => {
       selectedFile = e.target.files[0];
       if (selectedFile) {
@@ -260,13 +323,25 @@ if (inputBtn) {
 }
 
 function displayUploadedFile() {
-  const fileCard = document.createElement('div');
-  fileCard.className = 'uploaded-file-card';
+  const fileCard = document.getElementById('fileCard');
+  fileCard.style.display = 'block';
 
   let fileType = 'File';
   if (selectedFile.type.includes('pdf')) fileType = 'PDF';
-  else if (selectedFile.type.includes('image')) fileType = 'Image';
   else fileType = 'Text';
+  // const input = document.getElementById('inputArea');
+  // function positionFileCard(input, fileCard) {
+  // // 1. Get the boundary coordinates of the input
+  // const rect = input.getBoundingClientRect();
+
+  // // 2. Account for page scrolling so the card doesn't misalign when scrolling
+  // const scrollTop = window.scrollY || document.documentElement.scrollTop;
+  // const scrollLeft = window.scrollX || document.documentElement.scrollLeft;
+
+  // // 3. Apply coordinates (Example: Placing the card directly below the input)
+  // uploaded-file-card.style.top = `${rect.top + scrollTop}px`;
+  // uploaded-file-card.style.left = `${rect.left + scrollLeft}px`;
+  // }
 
   fileCard.innerHTML = `
     <div class="file-icon">${fileType}</div>
@@ -274,7 +349,7 @@ function displayUploadedFile() {
       <div class="file-name">${selectedFile.name}</div>
       <div class="file-size">${(selectedFile.size / 1024).toFixed(1)} KB</div>
     </div>
-    <button class="file-remove" onclick="removeUploadedFile(this)">x</button>
+    <button class="file-remove" onclick="removeUploadedFile(this)"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x-icon lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
   `;
 
   chatMessages.appendChild(fileCard);
@@ -286,17 +361,23 @@ function removeUploadedFile(btn) {
   btn.closest('.uploaded-file-card').remove();
 }
 
-// Nav search
-const navSearchInput = document.getElementById('navSearchInput');
-if (navSearchInput) {
-  navSearchInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && navSearchInput.value.trim()) {
-      setQuery(navSearchInput.value.trim());
-      navSearchInput.value = '';
-      chatInput.scrollIntoView({ behavior: 'smooth' });
+//Dark Mode
+const toggle = document.getElementById('themeToggle');
+
+toggle.addEventListener('click', () => {
+    const current = document.documentElement.dataset.theme;
+
+    if(current === 'dark'){
+        document.documentElement.dataset.theme = 'light';
+        localStorage.setItem('theme','light');
+    }else{
+        document.documentElement.dataset.theme = 'dark';
+        localStorage.setItem('theme','dark');
     }
-  });
-}
+});
+
+document.documentElement.dataset.theme =
+    localStorage.getItem('theme') || 'light';
 async function loadWeather() {
   try {
     // Makurdi coordinates

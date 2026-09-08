@@ -5,15 +5,23 @@ let allBuildings = [];
 let editingBuildingId = null;
 let editingOfficeId   = null;
 let editingSpaceId    = null;
-let miniMap, pickerMap, routeMap;
+let miniMap, pickerMap;
 let pickerMarker = null;
 let routeWaypoints   = [];
 let routePolyline    = null;
 let waypointMarkers  = [];
 let pickerMarkers = [];
+let pathMap = null;
+let pathNodes = [];
+let pathEdges = [];
+let nodeMarkers = {};      // node id → AdvancedMarkerElement
+let edgePolylines = [];    // array of google.maps.Polyline
+let selectedNodeId = null; // first node selected in connect mode
+let pathMode = 'place';    // 'place' or 'connect'
+let initialized = false;
 
 /* ── initMap (Google Maps callback) ─────────────────────── */
-async function initMap() {
+window.initMap = async function() {
   const BSU = {lat:7.726636, lng:8.558};
 
   // Mini overview map
@@ -53,19 +61,6 @@ async function initMap() {
       }
     });
   }
-
-  // Route drawing map
-  const routeEl = document.getElementById('routeMap');
-  if (routeEl) {
-    routeMap = new google.maps.Map(routeEl, {
-      center: BSU, zoom: 16, mapTypeId: 'satellite',
-      disableDefaultUI: true, zoomControl: true,
-      cursor: 'crosshair',
-      mapId: 'cba0f345bbc76ac2a52f94c3',
-    });
-    routeMap.addListener('click', e => addWaypoint(e.latLng));
-  }
-
   await loadBuildings();
 
   populateBuildingSelects();
@@ -74,10 +69,42 @@ async function initMap() {
   renderPickerMarkers();
   loadOfficesTable();
   loadSpacesTable();
-  loadRoutes();
   loadDirectoryData();
   loadDashboard();
 }
+
+
+function initPathEditor() {
+  if (!initialized) {
+    pathMap = new google.maps.Map(document.getElementById('pathMap'), {
+      center: { lat: 7.726636, lng: 8.558 },
+      zoom: 17,
+      mapTypeId: 'satellite',
+      disableDefaultUI: true,
+      zoomControl: true,
+      mapId: 'cba0f345bbc76ac2a52f94c3',
+    });
+
+    allBuildings.forEach(b => {
+      const dot = document.createElement('div');
+      dot.style.cssText = `width:10px;height:10px;background:#f59e0b;border:2px solid #fff;border-radius:50%;opacity:.6;`;
+      new google.maps.marker.AdvancedMarkerElement({
+        position: { lat: b.latitude, lng: b.longitude },
+        map: pathMap,
+        title: b.name,
+        content: dot,
+      });
+    });
+
+    pathMap.addListener('click', e => handleMapClick(e.latLng, allBuildings));
+    setupControls();
+    initialized = true;
+  }
+
+  google.maps.event.trigger(pathMap, 'resize');
+  loadPathNetwork();
+}
+
 
 function renderPickerMarkers() {
   if (!pickerMap) return;
@@ -122,18 +149,6 @@ function renderPickerMarkers() {
   });
 }
 
-function renderRouteMarkers() {
-  if (!routeMap) return;
-  allBuildings.forEach(b => {
-    const dot = document.createElement('div');
-    dot.style.cssText = `width:12px;height:12px;background:#c9991a;border:2px solid #fff;border-radius:50%;`;
-    new google.maps.marker.AdvancedMarkerElement({
-      position: { lat: b.latitude, lng: b.longitude },
-      map: routeMap, title: b.name, content: dot,
-    });
-  });
-}
-
 /* Load Buuildings */
 async function loadBuildings() {
     const response = await fetch("/api/buildings");
@@ -141,26 +156,18 @@ async function loadBuildings() {
 
     populateBuildingSelects();
     renderPickerMarkers();
-    renderRouteMarkers()
 }
 
 /* ── Dashboard ───────────────────────────────────────────── */
 async function loadDashboard() {
   try {
-    const [buildings, spaces, offices, routes, activity] = await Promise.all([
+    const [buildings, spaces, offices, activity] = await Promise.all([
       fetch('/api/buildings').then(r=>r.json()),
       fetch('/api/spaces').then(r=>r.json()),
       fetch('/api/offices').then(r=>r.json()),
-      fetch('/api/routes').then(r=>r.json()),
       fetch('/api/activity').then(r=>r.json()),
     ]);
     allBuildings = buildings;
-
-    const set = (id,v) => { const el=document.getElementById(id); if(el) el.textContent=v; };
-    set('acBuildings', buildings.length);
-    set('acSpaces',    spaces.length);
-    set('acOffices',   offices.length);
-    set('acRoutes',    routes.length);
 
     // Dashboard summary tables (max 8)
     const dBld = document.getElementById('dashBuildingsBody');
@@ -222,11 +229,11 @@ function fmtTime(ts) {
 
 /* ── Building selects ────────────────────────────────────── */
 function populateBuildingSelects() {
-  const ids = ['oBuilding','sBuilding','oFilterBuilding','sFilterBuilding','rFrom','rTo','dirOffBuilding','dirSpcBuilding'];
+  const ids = ['oBuilding','sBuilding','oFilterBuilding','sFilterBuilding','rFrom','rTo','dirOffBuilding','dirSpcBuilding','markBuilding'];
   ids.forEach(id => {
     const sel = document.getElementById(id);
     if(!sel) return;
-    const hasAll = ['oFilterBuilding','sFilterBuilding','dirOffBuilding','dirSpcBuilding'].includes(id);
+    const hasAll = ['oFilterBuilding','sFilterBuilding','dirOffBuilding','dirSpcBuilding','markBuilding'].includes(id);
     sel.innerHTML = hasAll ? '<option value="">All buildings</option>' : '<option value="">Select a building…</option>';
     allBuildings.forEach(b => sel.add(new Option(b.name, b.id)));
   });
@@ -508,91 +515,6 @@ async function deleteSpace(id) {
   loadSpacesTable(); loadDashboard();
 }
 
-/* ── Route builder ───────────────────────────────────────── */
-function addWaypoint(latLng) {
-  routeWaypoints.push(latLng);
-
-  const dot = document.createElement('div');
-  dot.style.cssText = `width:14px;height:14px;background:#1a5c38;border:2px solid #fff;border-radius:50%;cursor:pointer;`;
-
-  const marker = new google.maps.marker.AdvancedMarkerElement({
-    position: latLng,
-    map: routeMap,
-    title: `Waypoint ${routeWaypoints.length}`,
-    content: dot,
-  });
-
-  marker.addListener('gmp-click', () => {
-    const idx = waypointMarkers.indexOf(marker);
-    if (idx > -1) {
-      routeWaypoints.splice(idx, 1);
-      waypointMarkers.splice(idx, 1);
-      marker.map = null;
-      updateRoutePolyline();
-    }
-  });
-
-  waypointMarkers.push(marker);
-  document.getElementById('waypointCount').textContent = routeWaypoints.length;
-  updateRoutePolyline();
-}
-
-function updateRoutePolyline() {
-  if(routePolyline) routePolyline.setMap(null);
-  if(routeWaypoints.length<2) return;
-  routePolyline=new google.maps.Polyline({
-    path:routeWaypoints, map:routeMap,
-    strokeColor:'#1a5c38', strokeOpacity:.8, strokeWeight:3,
-    icons:[{icon:{path:'M 0,-1 0,1',strokeOpacity:1,scale:4},offset:'0',repeat:'20px'}]
-  });
-}
-
-const clearRouteBtn=document.getElementById('clearRouteBtn');
-if(clearRouteBtn) clearRouteBtn.onclick=()=>{
-  routeWaypoints=[]; waypointMarkers.forEach(m=>m.setMap(null)); waypointMarkers=[];
-  if(routePolyline){waypointMarkers.forEach(m => m.map = null);routePolyline=null;}
-  document.getElementById('waypointCount').textContent=0;
-};
-
-const saveRouteBtn=document.getElementById('saveRouteBtn');
-if(saveRouteBtn) saveRouteBtn.onclick=async()=>{
-  const fromId=document.getElementById('rFrom').value;
-  const toId  =document.getElementById('rTo').value;
-  if(!fromId||!toId){showFeedback('routeFeedback','Select From and To buildings.','error');return;}
-  if(routeWaypoints.length<2){showFeedback('routeFeedback','Add at least 2 waypoints on the map.','error');return;}
-  const body={
-    from_building_id:parseInt(fromId), to_building_id:parseInt(toId),
-    instruction:document.getElementById('rInstruction').value.trim()||'Follow the marked footpath.',
-    walk_minutes:parseInt(document.getElementById('rWalkMins').value)||0,
-    landmarks:document.getElementById('rLandmarks').value.trim(),
-    waypoints:routeWaypoints.map(p=>({lat:p.lat(),lng:p.lng()})),
-  };
-  const resp=await fetch('/api/routes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(resp.ok){
-    showFeedback('routeFeedback','Route saved!','success');
-    clearRouteBtn.click(); loadRoutes();
-  } else {
-    const err=await resp.json(); showFeedback('routeFeedback',err.error||'Error saving route.','error');
-  }
-};
-
-function loadRoutes() {
-  const list=document.getElementById('savedRoutesList'); if(!list) return;
-  fetch('/api/routes').then(r=>r.json()).then(routes=>{
-    list.innerHTML=routes.map(r=>`
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:.5rem .75rem;background:var(--bg-2);border-radius:var(--radius-sm);font-size:.82rem;">
-        <span>📍 <strong>${r.from_name}</strong> → <strong>${r.to_name}</strong> (${r.waypoints?.length||0} pts)</span>
-        <button class="tbl-btn del" onclick="deleteRoute(${r.id})"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-trash2-icon lucide-trash-2"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>
-      </div>`).join('') || '<div style="color:var(--text-3);font-size:.82rem;">No routes saved yet.</div>';
-  });
-}
-
-async function deleteRoute(id) {
-  if(!confirm('Delete this route?')) return;
-  await fetch(`/api/routes/${id}`,{method:'DELETE'});
-  loadRoutes();
-}
-
 /* ── Directory ───────────────────────────────────────────── */
 let dirBuildings=[], dirOffices=[], dirSpaces=[];
 
@@ -678,6 +600,267 @@ function renderDirSpaces(filter='',bldId='',type='') {
     </tr>`).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:2rem;">No results</td></tr>';
 }
 
+/* ── Path Network Editor ─────────────────────────────────── */
+
+
+// ── Load existing network ─────────────────────────────────
+async function loadPathNetwork() {
+  try {
+    const [nodes, edges] = await Promise.all([
+      fetch('/api/path/nodes').then(r => r.json()),
+      fetch('/api/path/edges').then(r => r.json()),
+    ]);
+
+    pathNodes = nodes;
+    pathEdges = edges;
+
+    // Clear existing markers and lines
+    Object.values(nodeMarkers).forEach(m => m.map = null);
+    nodeMarkers = {};
+    edgePolylines.forEach(p => p.setMap(null));
+    edgePolylines = [];
+
+    // Render all nodes
+    nodes.forEach(n => renderNode(n));
+
+    // Render all edges
+    edges.forEach(e => renderEdge(e));
+
+    updateCounts();
+  } catch (err) {
+    console.error('Failed to load path network:', err);
+  }
+}
+
+// ── Render a single node on the map ──────────────────────
+function renderNode(node) {
+  const dot = document.createElement('div');
+
+  // Building nodes are gold, junctions are green
+  // This visually shows which nodes are attached to buildings
+  const color = node.node_type === 'building' ? '#f59e0b' : '#22c55e';
+
+  dot.style.cssText = `
+    width: 12px; height: 12px;
+    background: ${color};
+    border: 2px solid #fff;
+    border-radius: 50%;
+    cursor: pointer;
+    transition: transform .15s;
+  `;
+
+  const marker = new google.maps.marker.AdvancedMarkerElement({
+    position: { lat: node.latitude, lng: node.longitude },
+    map: pathMap,
+    title: node.name || `Node ${node.id}`,
+    content: dot,
+  });
+
+  marker.addListener('gmp-click', () => handleNodeClick(node, dot));
+  nodeMarkers[node.id] = marker;
+  return marker;
+}
+
+// ── Render an edge (line between two nodes) ───────────────
+function renderEdge(edge) {
+  const line = new google.maps.Polyline({
+    path: [
+      { lat: edge.from_lat, lng: edge.from_lng },
+      { lat: edge.to_lat,   lng: edge.to_lng   },
+    ],
+    map: pathMap,
+    strokeColor: '#22c55e',
+    strokeOpacity: 0.8,
+    strokeWeight: 2,
+  });
+
+  // Click edge to delete it
+  line.addListener('click', async () => {
+    if (!confirm('Delete this path connection?')) return;
+    await fetch(`/api/path/edges/${edge.id}`, { method: 'DELETE' });
+    line.setMap(null);
+    edgePolylines = edgePolylines.filter(p => p !== line);
+    updateCounts();
+  });
+
+  edgePolylines.push(line);
+}
+
+// ── Handle click on the map ───────────────────────────────
+async function handleMapClick(latLng, buildings) {
+  if (pathMode !== 'place') return;
+
+  const lat = latLng.lat();
+  const lng = latLng.lng();
+
+  // Check if "snap to building" is on
+  const snap = document.getElementById('snapToBuilding').checked;
+  let nodeType = 'junction';
+  let buildingId = null;
+  let name = '';
+
+  if (snap) {
+    // Find nearest building within 20 meters
+    const nearest = buildings.reduce((best, b) => {
+      const d = haversineMeters(lat, lng, b.latitude, b.longitude);
+      return d < best.dist ? { b, dist: d } : best;
+    }, { b: null, dist: Infinity });
+
+    if (nearest.dist < 20) {
+      nodeType  = 'building';
+      buildingId = nearest.b.id;
+      name      = nearest.b.name + ' Entrance';
+    }
+  }
+
+  try {
+    const response = await fetch('/api/path/nodes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ latitude: lat, longitude: lng, node_type: nodeType, building_id: buildingId, name }),
+    });
+
+    const node = await response.json();
+    pathNodes.push(node);
+    renderNode(node);
+    updateCounts();
+  } catch (err) {
+    console.error('Failed to add node:', err);
+  }
+}
+
+// ── Handle click on an existing node ─────────────────────
+async function handleNodeClick(node, dot) {
+  if (pathMode === 'place') {
+    // In place mode, clicking a node deletes it
+    if (!confirm(`Delete node "${node.name || 'Node ' + node.id}"? This removes all its connections too.`)) return;
+    await fetch(`/api/path/nodes/${node.id}`, { method: 'DELETE' });
+    nodeMarkers[node.id].map = null;
+    delete nodeMarkers[node.id];
+    pathNodes = pathNodes.filter(n => n.id !== node.id);
+    await loadPathNetwork(); // reload to remove orphaned edges
+    return;
+  }
+
+  // In connect mode, first click selects a node, second click connects them
+  if (selectedNodeId === null) {
+    // First selection — highlight it
+    selectedNodeId = node.id;
+    dot.style.transform = 'scale(1.6)';
+    dot.style.background = '#a78bfa';
+    document.getElementById('pathTip').textContent =
+      `Selected: ${node.name || 'Node ' + node.id}. Now click the node to connect it to.`;
+  } else {
+    if (selectedNodeId === node.id) {
+      // Clicked same node — deselect
+      clearSelection();
+      return;
+    }
+
+    // Second selection — create edge between the two nodes
+    try {
+      const response = await fetch('/api/path/edges', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from_node_id: selectedNodeId,
+          to_node_id:   node.id,
+        }),
+      });
+      const edge = await response.json();
+
+      // Get coordinates for rendering
+      const fromNode = pathNodes.find(n => n.id === selectedNodeId);
+      renderEdge({
+        ...edge,
+        from_lat: fromNode.latitude,
+        from_lng: fromNode.longitude,
+        to_lat:   node.latitude,
+        to_lng:   node.longitude,
+      });
+
+      pathEdges.push(edge);
+      updateCounts();
+      showFeedback('pathFeedback', `Connected! Distance: ${edge.distance_meters}m`, 'success');
+    } catch (err) {
+      console.error('Failed to add edge:', err);
+    }
+
+    clearSelection();
+  }
+}
+
+// ── Mode switching ────────────────────────────────────────
+function setupControls() {
+  document.getElementById('togglePathMode').addEventListener('click', () => {
+    pathMode = pathMode === 'place' ? 'connect' : 'place';
+    clearSelection();
+
+    const label  = document.getElementById('pathModeLabel');
+    const btn    = document.getElementById('togglePathMode');
+    const tip    = document.getElementById('pathTip');
+
+    if (pathMode === 'place') {
+      label.textContent = 'Mode: Place Node';
+      btn.textContent   = 'Switch to Connect Mode';
+      tip.textContent   = 'Click anywhere on the map to place a junction node. Click an existing node to delete it.';
+    } else {
+      label.textContent = 'Mode: Connect Nodes';
+      btn.textContent   = 'Switch to Place Mode';
+      tip.textContent   = 'Click a node to select it (turns purple), then click another node to draw a path between them.';
+    }
+  });
+
+  document.getElementById('savePathNetwork').addEventListener('click', () => {
+  showFeedback('pathFeedback', `Network saved — ${pathNodes.length} nodes, ${pathEdges.length} edges.`, 'success');
+  });
+  document.getElementById('deleteLastNode').addEventListener('click', async () => {
+    if (!pathNodes.length) return;
+    const last = pathNodes[pathNodes.length - 1];
+    await fetch(`/api/path/nodes/${last.id}`, { method: 'DELETE' });
+    nodeMarkers[last.id].map = null;
+    delete nodeMarkers[last.id];
+    pathNodes.pop();
+    await loadPathNetwork();
+  });
+}
+
+function clearSelection() {
+  // Reset any highlighted node back to normal color
+  if (selectedNodeId !== null) {
+    const marker = nodeMarkers[selectedNodeId];
+    if (marker) {
+      const dot = marker.content;
+      const node = pathNodes.find(n => n.id === selectedNodeId);
+      dot.style.transform = 'scale(1)';
+      dot.style.background = node?.node_type === 'building' ? '#f59e0b' : '#22c55e';
+    }
+  }
+  selectedNodeId = null;
+  document.getElementById('pathTip').textContent =
+    pathMode === 'place'
+      ? 'Click anywhere on the map to place a junction node.'
+      : 'Click a node to select it, then click another to connect them.';
+}
+
+function updateCounts() {
+  const nc = document.getElementById('nodeCount');
+  const ec = document.getElementById('edgeCount');
+  if (nc) nc.textContent = pathNodes.length;
+  if (ec) ec.textContent = pathEdges.length;
+}
+
+// ── Haversine in metres ───────────────────────────────────
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2
+    + Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180)
+    * Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
 // Directory filter wiring
 const dirBldSearch=document.getElementById('dirBldSearch');
 const dirBldCat   =document.getElementById('dirBldCat');
@@ -703,3 +886,5 @@ function showFeedback(id, msg, type) {
   el.textContent=msg; el.className=`feedback-msg ${type}`; el.style.display='block';
   setTimeout(()=>{el.style.display='none';},10000);
 }
+
+document.documentElement.dataset.theme = localStorage.getItem('theme') || 'light';

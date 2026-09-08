@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>AR Wayfinding — MOAUM Campus Map</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/ar.css') }}" />
+  <script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
+  <script src="https://raw.githack.com/AR-js-org/AR.js/master/aframe/build/aframe-ar.js"></script>
+</head>
+<body style="margin:0;overflow:hidden;background:#000;">
+  <div class="ar-hud">
+    <button class="ar-back-btn" id="arBack">✕ Exit AR</button>
+    <div class="ar-target-info">
+      <div class="ar-target-name" id="arTargetName">Loading…</div>
+      <div class="ar-target-dist" id="arTargetDist">— m away</div>
+    </div>
+  </div>
+
+  <a-scene
+    vr-mode-ui="enabled: false"
+    embedded
+    arjs="sourceType: webcam; videoTexture: true; debugUIEnabled: false;"
+  >
+    <a-camera gps-new-camera="gpsMinDistance: 5"></a-camera>
+    <a-entity id="arDestMarker"></a-entity>
+  </a-scene>
+
+  <script>
+    const BUILDING_ID = new URLSearchParams(window.location.search).get('id');
+  </script>
+  <script src="{{ url_for('static', filename='js/ar.js') }}" defer></script>
+</body>
+</html>

@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <script>
+            // Apply saved theme immediately, before CSS paints, to match the rest of the app
+            document.documentElement.dataset.theme = localStorage.getItem('theme') || 'light';
+        </script>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Google+Sans:ital,opsz,wght@0,17..18,400..700;1,17..18,400..700&family=Montserrat:ital,wght@0,100..900;1,100..900&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}" />
+        <title>Booking Page</title>
+        <style>
+            * { box-sizing: border-box; }
+
+            body {
+                margin: 0;
+                padding: 0;
+                min-height: 100vh;
+                width: 100vw;
+                font-family: var(--font-body);
+                background: var(--bg);
+                color: var(--text);
+            }
+
+            .schedule-form {
+                margin: 48px auto;
+                display: flex;
+                justify-content: center;
+                align-items: stretch;
+                flex-direction: column;
+                gap: 14px;
+                max-width: 480px;
+                width: 90%;
+                padding: 32px;
+                background: var(--bg);
+                border: 1px solid var(--border);
+                border-radius: var(--radius-lg);
+                box-shadow: var(--shadow);
+            }
+
+            .schedule-form h3 {
+                font-family: var(--font-head);
+                margin: 0 0 4px;
+                text-align: center;
+                color: var(--text-2);
+            }
+
+            .field-label {
+                font-size: 13px;
+                color: var(--text);
+                margin: 6px 0 -6px;
+            }
+
+            .feedbackmsg {
+                display: none;
+                padding: 10px 14px;
+                border-radius: var(--radius-sm);
+                font-size: 14px;
+                border: 1px solid transparent;
+            }
+            .feedbackmsg.show { display: block; }
+            .feedbackmsg.error {
+                background: color-mix(in srgb, var(--red-1) 12%, var(--bg));
+                color: var(--red-2);
+                border-color: color-mix(in srgb, var(--red-1) 30%, transparent);
+            }
+            .feedbackmsg.success {
+                background: color-mix(in srgb, var(--green) 12%, var(--bg));
+                color: var(--green);
+                border-color: color-mix(in srgb, var(--green) 30%, transparent);
+            }
+
+            .schedule-input,
+            select.schedule-input {
+                width: 100%;
+                height: 48px;
+                padding: 0 12px;
+                border: 1px solid var(--border);
+                border-radius: var(--radius-sm);
+                background: var(--bg);
+                font-family: inherit;
+                font-size: 15px;
+                color: var(--text);
+                outline: none;
+                transition: border-color var(--transition), box-shadow var(--transition);
+            }
+            .schedule-input:focus {
+                border-color: var(--blue);
+                box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 18%, transparent);
+            }
+            .schedule-input[readonly] {
+                background: var(--bg-2);
+                color: var(--text-4);
+            }
+            .schedule-input:disabled {
+                background: var(--bg-2);
+                color: var(--text-4);
+                cursor: not-allowed;
+                opacity: .6;
+            }
+
+            /* Mode toggle (Building / Space) */
+            .mode-toggle {
+                display: flex;
+                background: var(--bg-2);
+                border: 1px solid var(--border);
+                border-radius: var(--radius-sm);
+                padding: 4px;
+                gap: 4px;
+            }
+            .mode-toggle button {
+                flex: 1;
+                padding: 10px 0;
+                border: none;
+                border-radius: calc(var(--radius-sm) - 4px);
+                background: transparent;
+                color: var(--text-4);
+                font-family: inherit;
+                font-size: 14px;
+                font-weight: 500;
+                cursor: pointer;
+                transition: background var(--transition), color var(--transition);
+            }
+            .mode-toggle button.active {
+                background: var(--bg);
+                color: var(--text-2);
+                box-shadow: var(--shadow-sm) 0px 1px 4px 0px;
+            }
+
+            .duration-chips {
+                display: flex;
+                gap: 8px;
+            }
+            .chip {
+                flex: 1;
+                padding: 10px 0;
+                border: 1px solid var(--border);
+                border-radius: var(--radius-sm);
+                background: var(--bg);
+                color: var(--text-3);
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 14px;
+                transition: background var(--transition), color var(--transition), border-color var(--transition);
+            }
+            .chip:hover { border-color: var(--blue); }
+            .chip.active {
+                background: var(--blue);
+                border-color: var(--blue);
+                color: #fff;
+            }
+
+            .booking-btn {
+                margin-top: 8px;
+                height: 50px;
+                border: none;
+                border-radius: var(--radius-sm);
+                background: var(--red-3);
+                color: #fff;
+                font-family: inherit;
+                font-size: 16px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background var(--transition), opacity var(--transition);
+            }
+            .booking-btn:hover { background: var(--slate-600); }
+            .booking-btn:disabled {
+                background: var(--gray-500);
+                color: var(--text-4);
+                cursor: not-allowed;
+            }
+
+            .hidden { display: none !important; }
+
+            .back-btn {
+                width: 40px;
+                height: 40px;
+                border: none;
+                border-radius: var(--radius-sm);
+                background: var(--bg-2);
+                color: var(--text-3);
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                cursor: pointer;
+                transition: background var(--transition), color var(--transition);
+            }
+        </style>
+    </head>
+    <body>
+        <div class="schedule-form" id="passwordOverlay" style="display:none;">
+            <h3>Enter Password</h3>
+            <div class="feedbackmsg" id="pwFeedback"></div>
+            <input type="password" class="schedule-input" id="bookingPassword" placeholder="Password" />
+            <button class="booking-btn" id="pwSubmitBtn">Unlock</button>
+        </div>
+        <div class="schedule-form" id="scheduleContent" style="display:none;">
+            <button class="back-btn" onclick="window.history.back()">
+                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-left-icon lucide-arrow-left"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+            </button>
+            <h3>Schedule a Hall or space</h3>
+            <div class="feedbackmsg" id="feedback"></div>
+
+            <input type="text" class="schedule-input" id="bookedBy" placeholder="Full Name" required/>
+
+            <div class="mode-toggle" id="modeToggle">
+                <button type="button" class="active" data-mode="building">Book a Building</button>
+                <button type="button" data-mode="space">Book a Space</button>
+            </div>
+
+            <select class="schedule-input" id="building" required>
+                <option value="" disabled selected>Select a building…</option>
+            </select>
+
+            <select class="schedule-input hidden" id="space" required disabled>
+                <option value="" disabled selected>Select a space…</option>
+            </select>
+            <span class="field-label">Start Time</span>
+            <input type="time" class="schedule-input" id="startTime" required/>
+            <span class="field-label">End Time (use chips below)</span>
+            <input type="time" class="schedule-input" id="endTime" readonly />
+            <div class="duration-chips">
+                <button type="button" class="chip" data-hours="1">1 hr</button>
+                <button type="button" class="chip" data-hours="2">2 hrs</button>
+                <button type="button" class="chip" data-hours="3">3 hrs</button>
+            </div>
+
+            <span class="field-label">Date</span>
+            <input type="date" class="schedule-input" id="bookingDate" required/>
+            <input type="text" class="schedule-input" id="purpose" maxlength="20" placeholder="Purpose (e.g., CMP 101 Lecture)" required/>
+            <input type="text" class="schedule-input" id="contact" placeholder="Contact (e.g., 08012345678)" required/>
+
+            <button class="booking-btn" id="bookingBtn">Book</button>
+        </div>
+        <script>
+            async function checkBookingAuth() {
+                const res = await fetch('/api/booking/status');
+                const data = await res.json();
+                if (data.authenticated) {
+                    document.getElementById('scheduleContent').style.display = '';
+                } else {
+                    document.getElementById('passwordOverlay').style.display = '';
+                }
+            }
+            checkBookingAuth();
+
+            document.getElementById('pwSubmitBtn').addEventListener('click', async () => {
+                const password = document.getElementById('bookingPassword').value;
+                const pwFeedback = document.getElementById('pwFeedback');
+                try {
+                    const res = await fetch('/api/booking/auth', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ password })
+                    });
+                    const data = await res.json();
+                    if (data.success) {
+                        document.getElementById('passwordOverlay').style.display = 'none';
+                        document.getElementById('scheduleContent').style.display = '';
+                    } else {
+                        pwFeedback.textContent = 'Incorrect password.';
+                        pwFeedback.style.display = 'block';
+                    }
+                } catch (err) {
+                    pwFeedback.textContent = 'Could not reach the server.';
+                    pwFeedback.style.display = 'block';
+                }
+            });
+            const feedback = document.getElementById('feedback');
+            const buildingSelect = document.getElementById('building');
+            const spaceSelect = document.getElementById('space');
+            const bookingBtn = document.getElementById('bookingBtn');
+            const modeToggle = document.getElementById('modeToggle');
+
+            let mode = 'building'; // 'building' | 'space'
+            let allBuildings = [];
+
+            document.getElementById('bookingDate').value = new Date().toISOString().split('T')[0];
+
+            function showFeedback(message, type) {
+                feedback.textContent = message;
+                feedback.className = 'feedbackmsg show ' + type;
+            }
+            function clearFeedback() {
+                feedback.textContent = '';
+                feedback.className = 'feedbackmsg';
+            }
+
+            // ---- Mode toggle: Building vs Space ----
+            modeToggle.addEventListener('click', (e) => {
+                const btn = e.target.closest('button[data-mode]');
+                if (!btn) return;
+                mode = btn.dataset.mode;
+
+                modeToggle.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+
+                // Reset selections when switching mode
+                buildingSelect.value = '';
+                spaceSelect.innerHTML = '<option value="" disabled selected>Select a building first…</option>';
+                spaceSelect.disabled = true;
+
+                if (mode === 'building') {
+                    buildingSelect.classList.remove('hidden');
+                    spaceSelect.classList.add('hidden');
+                } else {
+                    buildingSelect.classList.add('hidden');
+                    spaceSelect.classList.remove('hidden');
+                    loadSpaces();
+                }
+                clearFeedback();
+            });
+
+            // ---- Load buildings, filter to 'academic' client-side ----
+            // NOTE: /api/buildings is shared with other parts of the app and returns
+            // every building, so we filter here rather than adding a server-side param.
+            async function loadBuildings() {
+                try {
+                    const resp = await fetch('/api/buildings');
+                    if (!resp.ok) throw new Error('Failed to load buildings');
+                    const buildings = await resp.json();
+                    allBuildings = buildings.filter(b => b.category === 'academic');
+
+                    buildingSelect.innerHTML = '<option value="" disabled selected>Select a building…</option>';
+                    allBuildings.forEach(b => {
+                        const opt = document.createElement('option');
+                        opt.value = b.id;
+                        opt.textContent = b.name;
+                        buildingSelect.appendChild(opt);
+                    });
+                } catch (err) {
+                    showFeedback('Could not load buildings. Please refresh the page.', 'error');
+                }
+            }
+
+            // ---- When a building is picked in "space" mode, load its spaces ----
+            async function loadSpaces() {
+                spaceSelect.innerHTML = '<option value="" disabled selected>Loading spaces…</option>';
+                spaceSelect.disabled = true;
+                try {
+                    const resp = await fetch('/api/spaces');
+                    if (!resp.ok) throw new Error('Failed to load spaces');
+                    const spaces = await resp.json();
+
+                    spaceSelect.innerHTML = '<option value="" disabled selected>Select a space…</option>';
+                    spaces.forEach(s => {
+                        const opt = document.createElement('option');
+                        opt.value = s.id;
+                        opt.textContent = `${s.name} — ${s.building_name || 'Unknown building'}`;
+                        spaceSelect.appendChild(opt);
+                    });
+                    spaceSelect.disabled = false;
+                } catch (err) {
+                    spaceSelect.innerHTML = '<option value="" disabled selected>Could not load spaces</option>';
+                }
+            }
+
+            loadBuildings();
+
+            // ---- Duration chips ----
+            document.querySelectorAll('.duration-chips .chip').forEach(chip => {
+                chip.addEventListener('click', () => {
+                    const start = document.getElementById('startTime').value;
+                    if (!start) {
+                        showFeedback('Pick a start time first.', 'error');
+                        return;
+                    }
+                    const [h, m] = start.split(':').map(Number);
+                    const hours = parseInt(chip.dataset.hours);
+                    const endHour = (h + hours) % 24;
+                    const endMin = m.toString().padStart(2, '0');
+                    const endHourPad = endHour.toString().padStart(2, '0');
+                    document.getElementById('endTime').value = `${endHourPad}:${endMin}`;
+
+                    document.querySelectorAll('.duration-chips .chip').forEach(c => c.classList.remove('active'));
+                    chip.classList.add('active');
+                    clearFeedback();
+                });
+            });
+
+            // ---- Submit booking ----
+            bookingBtn.addEventListener('click', async () => {
+                clearFeedback();
+
+                let buildingId = null;
+                let spaceId = null;
+
+                if (mode === 'building') {
+                    buildingId = buildingSelect.value;
+                    if (!buildingId) {
+                        showFeedback('Please select a building.', 'error');
+                        return;
+                    }
+                } else {
+                    spaceId = spaceSelect.value;
+                    if (!spaceId) {
+                        showFeedback('Please select a building, then a space.', 'error');
+                        return;
+                    }
+                }
+
+                const bookedBy = document.getElementById('bookedBy').value.trim();
+                const startTime = document.getElementById('startTime').value;
+                const endTime = document.getElementById('endTime').value;
+                const date = document.getElementById('bookingDate').value;
+                const purpose = document.getElementById('purpose').value.trim();
+                const contact = document.getElementById('contact').value.trim();
+
+                if (!bookedBy || !startTime || !endTime || !date || !purpose || !contact) {
+                    showFeedback('Please fill in all fields.', 'error');
+                    return;
+                }
+
+                // Only one of building_id / space_id is ever sent
+                const body = {
+                    booked_by: bookedBy,
+                    start_time: startTime,
+                    end_time: endTime,
+                    date: date,
+                    purpose: purpose,
+                    contact: contact,
+                    building_id: buildingId || null,
+                    space_id: spaceId || null
+                };
+
+                bookingBtn.disabled = true;
+                bookingBtn.textContent = 'Booking…';
+
+                try {
+                    const resp = await fetch('/api/bookings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body)
+                    });
+                    const result = await resp.json().catch(() => ({}));
+
+                    if (resp.ok) {
+                        showFeedback('Booking added successfully!', 'success');
+                    } else if (resp.status === 409) {
+                        showFeedback(
+                            result.error || 'That slot is already booked. Try a different time, date, or space.',
+                            'error'
+                        );
+                    } else {
+                        showFeedback(result.error || 'Something went wrong.', 'error');
+                    }
+                } catch (err) {
+                    showFeedback('Network error — please try again.', 'error');
+                } finally {
+                    bookingBtn.disabled = false;
+                    bookingBtn.textContent = 'Book';
+                }
+            });
+        </script>
+    </body>
+</html>

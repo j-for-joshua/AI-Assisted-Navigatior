@@ -17,11 +17,14 @@
   </button>
   <!-- Sidebar -->
   <aside class="admin-sidebar collapsed" id="adminSidebar">
-    <nav class="admin-nav">
+    <nav class="admin-nav" id="adminNav">
       <div class="admin-nav-section">
+        <button class="admin-nav-item" onclick="window.location.href='/'">
+          <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-house-icon lucide-house"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span class="nav-text">Home</span>
+        </button>
         <button class="admin-nav-item active" data-section="dashboard">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8"/></svg>
-          <span class="nav-text">Dashboard</span>
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layout-dashboard-icon lucide-layout-dashboard"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>          <span class="nav-text">Dashboard</span>
         </button>
         <button class="admin-nav-item" data-section="buildings">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-university-icon lucide-university"><path d="M14 21v-3a2 2 0 0 0-4 0v3"/><path d="M18 12h.01"/><path d="M18 16h.01"/><path d="M22 7a1 1 0 0 0-1-1h-2a2 2 0 0 1-1.143-.359L13.143 2.36a2 2 0 0 0-2.286-.001L6.143 5.64A2 2 0 0 1 5 6H3a1 1 0 0 0-1 1v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2z"/><path d="M6 12h.01"/><path d="M6 16h.01"/><circle cx="12" cy="10" r="2"/></svg>        
@@ -43,9 +46,9 @@
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-map-pinned-icon lucide-map-pinned"><path d="M18 8c0 3.613-3.869 7.429-5.393 8.795a1 1 0 0 1-1.214 0C9.87 15.429 6 11.613 6 8a6 6 0 0 1 12 0"/><circle cx="12" cy="8" r="2"/><path d="M8.714 14h-3.71a1 1 0 0 0-.948.683l-2.004 6A1 1 0 0 0 3 22h18a1 1 0 0 0 .948-1.316l-2-6a1 1 0 0 0-.949-.684h-3.712"/></svg>
           <span class="nav-text">Map</span>
         </a>
-        <button class="admin-nav-item" data-section="routes">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-route-icon lucide-route"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>        
-          <span class="nav-text">Routes</span>
+        <button class="admin-nav-item" data-section="paths">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-waypoints-icon lucide-waypoints"><path d="m10.586 5.414-5.172 5.172"/><path d="m18.586 13.414-5.172 5.172"/><path d="M6 12h12"/><circle cx="12" cy="20" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="20" cy="12" r="2"/><circle cx="4" cy="12" r="2"/></svg>
+          <span class="nav-text">Path Network</span>
         </button>
       </div>
     </nav>
@@ -64,399 +67,340 @@
   </aside>
 
   <main class="admin-main" id="adminMain">
-    <div class="admin-content">
-      <!-- ── DASHBOARD ─────────────────────────────────────────── -->
-      <div id="sec-dashboard" class="admin-section">
-        <!-- Top bar -->
-        <header class="admin-topbar" id="adminTopbar">
-          <div class="admin-topbar-left">
-            <div class="admin-sidebar-logo">
-              <img src="{{ url_for('static', filename='logo.png') }}" alt="BSU"/></div>
-            <div>
-              <h1 class="admin-page-title" id="mainTitle">Dashboard</h1>
-              <p class="admin-page-sub">BSU Campus Map & Directory Management</p>
-            </div>
+    <!-- ── DASHBOARD ─────────────────────────────────────────── -->
+    <div id="sec-dashboard" class="admin-section">
+      <!-- Top bar -->
+      <header class="admin-topbar" id="adminTopbar">
+        <div class="admin-topbar-left">
+          <div class="admin-sidebar-logo">
+            <img src="{{ url_for('static', filename='logo.png') }}" alt="BSU"/></div>
+          <div>
+            <h1 class="admin-page-title" id="mainTitle">Dashboard</h1>
+            <p class="admin-page-sub">BSU Campus Map & Directory Management</p>
           </div>
-          <div class="admin-topbar-right">
-            <a href="/" class="btn-secondary" style="font-size:.8rem;padding:.4rem .875rem;">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 12L12 3l9 9v9H15v-5h-6v5H3v-9z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
-            </a>
+        </div>
+        <div class="admin-topbar-right">
+          <a href="/" class="btn-secondary" style="font-size:.8rem;padding:.4rem .875rem;">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 12L12 3l9 9v9H15v-5h-6v5H3v-9z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          </a>
+        </div>
+      </header>
+      <div class="dashboard-row">
+        <div class="dashboard-card quick-actions-card">
+          <div class="card-head"><h3 class="card-title">Quick Actions</h3></div>
+          <div class="quick-actions-grid">
+            <button class="qa-btn" onclick="navTo('buildings')">
+              <div class="qa-icon" style="background:#f0fdf4;color:#15803d;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              </div>
+              <span>Add Building</span>
+            </button>
+            <button class="qa-btn" onclick="navTo('offices')">
+              <div class="qa-icon" style="background:#faf5ff;color:#6d28d9;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="9" cy="7" r="4" stroke="currentColor" stroke-width="2"/></svg>
+              </div>
+              <span>Add Office</span>
+            </button>
+            <button class="qa-btn" onclick="navTo('spaces')">
+              <div class="qa-icon" style="background:#eff6ff;color:#1d4ed8;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="2"/><path d="M3 9h18M9 21V9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              </div>
+              <span>Add Space</span>
+            </button>
+            <button class="qa-btn" onclick="navTo('directory')">
+              <div class="qa-icon" style="color:#92680c;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              </div>
+              <span>Directory</span>
+            </button>
           </div>
-        </header>
-        <div class="analytics-grid">
-          <div class="analytics-card">
-            <div class="analytics-card-icon" style="background:#f0fdf4;color:#15803d;">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><polyline points="9 22 9 12 15 12 15 22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            </div>
-            <div class="analytics-body">
-              <span class="analytics-label">Buildings</span>
-              <div class="analytics-num-row"><span class="analytics-num" id="acBuildings">—</span></div>
-            </div>
+
+          <div class="card-head" style="margin-top:1.5rem;padding-top:1.5rem;border-top:1px solid var(--border);">
+            <h3 class="card-title">Recent Activity</h3>
           </div>
-          <div class="analytics-card">
-            <div class="analytics-card-icon" style="background:#eff6ff;color:#1d4ed8;">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="3" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="3" y="14" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="14" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/></svg>
-            </div>
-            <div class="analytics-body">
-              <span class="analytics-label">Spaces & Halls</span>
-              <div class="analytics-num-row"><span class="analytics-num" id="acSpaces">—</span></div>
-            </div>
-          </div>
-          <div class="analytics-card">
-            <div class="analytics-card-icon" style="background:#faf5ff;color:#6d28d9;">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="7" r="4" stroke="currentColor" stroke-width="1.8"/></svg>
-            </div>
-            <div class="analytics-body">
-              <span class="analytics-label">Offices</span>
-              <div class="analytics-num-row"><span class="analytics-num" id="acOffices">—</span></div>
-            </div>
-          </div>
-          <div class="analytics-card">
-            <div class="analytics-card-icon" style="background:var(--bsu-gold-dim);color:#92680c;">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 12h18M3 6h18M3 18h18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            </div>
-            <div class="analytics-body">
-              <span class="analytics-label">Routes</span>
-              <div class="analytics-num-row"><span class="analytics-num" id="acRoutes">—</span></div>
-            </div>
+          <div class="activity-feed" id="activityFeed">
+            <div style="color:var(--text-3);font-size:.82rem;">Loading…</div>
           </div>
         </div>
 
-        <div class="dashboard-row">
-          <div class="dashboard-card quick-actions-card">
-            <div class="card-head"><h3 class="card-title">Quick Actions</h3></div>
-            <div class="quick-actions-grid">
-              <button class="qa-btn" onclick="navTo('buildings')">
-                <div class="qa-icon" style="background:#f0fdf4;color:#15803d;">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                </div>
-                <span>Add Building</span>
-              </button>
-              <button class="qa-btn" onclick="navTo('offices')">
-                <div class="qa-icon" style="background:#faf5ff;color:#6d28d9;">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="9" cy="7" r="4" stroke="currentColor" stroke-width="2"/></svg>
-                </div>
-                <span>Add Office</span>
-              </button>
-              <button class="qa-btn" onclick="navTo('spaces')">
-                <div class="qa-icon" style="background:#eff6ff;color:#1d4ed8;">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="2"/><path d="M3 9h18M9 21V9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                </div>
-                <span>Add Space</span>
-              </button>
-              <button class="qa-btn" onclick="navTo('directory')">
-                <div class="qa-icon" style="color:#92680c;">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                </div>
-                <span>Directory</span>
-              </button>
-            </div>
-
-            <div class="card-head" style="margin-top:1.5rem;padding-top:1.5rem;border-top:1px solid var(--border);">
-              <h3 class="card-title">Recent Activity</h3>
-            </div>
-            <div class="activity-feed" id="activityFeed">
-              <div style="color:var(--text-3);font-size:.82rem;">Loading…</div>
-            </div>
-          </div>
-
-          <div class="dashboard-card map-overview-card">
-            <div class="card-head">
-              <h3 class="card-title">Campus Map Overview</h3>
-              <a href="/map" class="card-action-link">Open full map →</a>
-            </div>
-            <div id="miniMap" class="mini-map"></div>
-          </div>
-        </div>
-
-        <!-- Summary tables -->
-        <div class="dashboard-card" style="margin-bottom:1rem;">
+        <div class="dashboard-card map-overview-card">
           <div class="card-head">
-            <h3 class="card-title">Recent Buildings</h3>
-            <span class="show-all-link" onclick="navTo('buildings')">Show All →</span>
+            <h3 class="card-title">Campus Map Overview</h3>
+            <a href="/map" class="card-action-link">Open full map →</a>
+          </div>
+          <div id="miniMap" class="mini-map"></div>
+        </div>
+      </div>
+
+      <!-- Summary tables -->
+      <div class="dashboard-card" style="margin-bottom:1rem;">
+        <div class="card-head">
+          <h3 class="card-title">Recent Buildings</h3>
+          <span class="show-all-link" onclick="navTo('buildings')">Show All →</span>
+        </div>
+        <div class="table-wrap">
+          <table class="admin-table">
+            <thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Coordinates</th></tr></thead>
+            <tbody id="dashBuildingsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="dashboard-row">
+        <div class="dashboard-card">
+          <div class="card-head">
+            <h3 class="card-title">Recent Offices</h3>
+            <span class="show-all-link" onclick="navTo('directory','offices')">Show All →</span>
           </div>
           <div class="table-wrap">
             <table class="admin-table">
-              <thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Coordinates</th></tr></thead>
-              <tbody id="dashBuildingsBody"></tbody>
+              <thead><tr><th>Office</th><th>Dept.</th><th>Building</th></tr></thead>
+              <tbody id="dashOfficesBody"></tbody>
             </table>
           </div>
         </div>
-
-        <div class="dashboard-row">
-          <div class="dashboard-card">
-            <div class="card-head">
-              <h3 class="card-title">Recent Offices</h3>
-              <span class="show-all-link" onclick="navTo('directory','offices')">Show All →</span>
-            </div>
-            <div class="table-wrap">
-              <table class="admin-table">
-                <thead><tr><th>Office</th><th>Dept.</th><th>Building</th></tr></thead>
-                <tbody id="dashOfficesBody"></tbody>
-              </table>
-            </div>
-          </div>
-          <div class="dashboard-card">
-            <div class="card-head">
-              <h3 class="card-title">Recent Spaces</h3>
-              <span class="show-all-link" onclick="navTo('directory','spaces')">Show All →</span>
-            </div>
-            <div class="table-wrap">
-              <table class="admin-table">
-                <thead><tr><th>Space</th><th>Type</th><th>Building</th></tr></thead>
-                <tbody id="dashSpacesBody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div><!-- /sec-dashboard -->
-
-      <!-- ── BUILDINGS ──────────────────────────────────────────── -->
-      <div id="sec-buildings" class="admin-section" style="display:none;">
-        <div class="dashboard-card" id="addSection">
-          <div class="card-head">
-            <h3 class="card-title" id="formTitle">Add Building / Location</h3>
-            <button class="btn-ghost" id="cancelEditBtn" hidden>Cancel Edit</button>
-          </div>
-          <div class="form-two-col">
-            <div class="form-fields-col">
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Building Name *</label><input type="text" id="fName" class="form-input" placeholder="e.g. Main Library"/></div>
-                <div class="form-group"><label class="form-label">Short Code</label><input type="text" id="fShort" class="form-input" placeholder="e.g. LIB" maxlength="8"/></div>
-              </div>
-              <div class="form-group">
-                <label class="form-label">Category</label>
-                <select id="fCat" class="form-select">
-                  <option value="faculty">Faculty</option><option value="department">Department</option>
-                  <option value="facility">Facility</option><option value="academic">Academic</option>
-                  <option value="administrative">Administrative</option><option value="student">Student</option>
-                </select>
-              </div>
-              <div class="form-group"><label class="form-label">Description</label><textarea id="fDesc" class="form-textarea" rows="3" placeholder="Brief description…"></textarea></div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Latitude *</label><input type="number" id="fLat" class="form-input" placeholder="e.g. 7.7266" step="0.0001"/></div>
-                <div class="form-group"><label class="form-label">Longitude *</label><input type="number" id="fLng" class="form-input" placeholder="e.g. 8.5580" step="0.0001"/></div>
-              </div>
-              <div class="form-group"><label class="form-label">Number of Floors</label><input type="number" id="fFloors" class="form-input" placeholder="1" min="1" max="50" value="1"/></div>
-              <div class="tip-box">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/><path d="M12 16v-4M12 8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                Click anywhere on the map picker to auto-fill latitude &amp; longitude.
-              </div>
-              <div class="form-actions">
-                <button class="btn-primary" id="submitBtn">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                  Add Building
-                </button>
-              </div>
-              <div class="feedback-msg" id="feedbackMsg"></div>
-            </div>
-            <div class="map-picker-col">
-              <div class="form-label" style="margin-bottom:.75rem;">Click to Pick Location</div>
-              <div id="pickerMap" class="picker-map"></div>
-              <p class="picker-hint">Selected: <span id="pickerCoords" style="font-weight:600;color:var(--text);">none</span></p>
-            </div>
-          </div>
-        </div>
-
         <div class="dashboard-card">
           <div class="card-head">
-            <h3 class="card-title">All Buildings</h3>
-            <input type="text" id="tableSearch" class="table-search-input" placeholder="Search buildings…"/>
+            <h3 class="card-title">Recent Spaces</h3>
+            <span class="show-all-link" onclick="navTo('directory','spaces')">Show All →</span>
           </div>
           <div class="table-wrap">
-            <table class="admin-table" id="buildingsTable">
-              <thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Coordinates</th><th>Floors</th><th>Actions</th></tr></thead>
-              <tbody id="tableBody"></tbody>
+            <table class="admin-table">
+              <thead><tr><th>Space</th><th>Type</th><th>Building</th></tr></thead>
+              <tbody id="dashSpacesBody"></tbody>
             </table>
           </div>
         </div>
-      </div><!-- /sec-buildings -->
+      </div>
+    </div><!-- /sec-dashboard -->
 
-      <!-- ── OFFICES ───────────────────────────────────────────── -->
-      <div id="sec-offices" class="admin-section" style="display:none;">
-        <div class="dashboard-card" id="officesSection">
-          <div class="card-head">
-            <h3 class="card-title">Add / Edit Office</h3>
-            <button class="btn-ghost" id="cancelOfficeBtn" hidden>Cancel</button>
-          </div>
-          <div class="form-two-col">
-            <div class="form-fields-col">
-              <div class="form-group"><label class="form-label">Building *</label><select id="oBuilding" class="form-select"><option value="">Select a building…</option></select></div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Office Name *</label><input type="text" id="oName" class="form-input" placeholder="e.g. HOD Computer Science"/></div>
-                <div class="form-group"><label class="form-label">Department</label><input type="text" id="oDept" class="form-input" placeholder="e.g. Computer Science"/></div>
-              </div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Floor</label><input type="number" id="oFloor" class="form-input" placeholder="1" min="0" value="1"/></div>
-                <div class="form-group"><label class="form-label">Contact / Phone</label><input type="text" id="oContact" class="form-input" placeholder="e.g. 08012345678"/></div>
-              </div>
-              <div class="form-group"><label class="form-label">Description</label><textarea id="oDesc" class="form-textarea" rows="2" placeholder="Optional extra info…"></textarea></div>
-              <div class="form-actions">
-                <button class="btn-primary" id="saveOfficeBtn">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                  Add Office
-                </button>
-              </div>
-              <div class="feedback-msg" id="officeFeedback"></div>
-            </div>
-            <div>
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.75rem;">
-                <div class="form-label" style="margin:0;">Saved Offices</div>
-                <select id="oFilterBuilding" class="form-select" style="font-size:.8rem;padding:.4rem .75rem;width:auto;"><option value="">All buildings</option></select>
-              </div>
-              <div class="table-wrap">
-                <table class="admin-table"><thead><tr><th>Office</th><th>Department</th><th>Building</th><th>Floor</th><th>Contact</th><th>Actions</th></tr></thead><tbody id="officesTableBody"></tbody></table>
-              </div>
-            </div>
-          </div>
+    <!-- ── BUILDINGS ──────────────────────────────────────────── -->
+    <div id="sec-buildings" class="admin-section" style="display:none;">
+      <div class="dashboard-card" id="addSection">
+        <div class="card-head">
+          <h3 class="card-title" id="formTitle">Add Building / Location</h3>
+          <button class="btn-ghost" id="cancelEditBtn" hidden>Cancel Edit</button>
         </div>
-      </div><!-- /sec-offices -->
-
-      <!-- ── SPACES ────────────────────────────────────────────── -->
-      <div id="sec-spaces" class="admin-section" style="display:none;">
-        <div class="dashboard-card" id="spacesSection">
-          <div class="card-head">
-            <h3 class="card-title">Add / Edit Space</h3>
-            <button class="btn-ghost" id="cancelSpaceBtn" hidden>Cancel</button>
-          </div>
-          <div class="form-two-col">
-            <div class="form-fields-col">
-              <div class="form-group"><label class="form-label">Building *</label><select id="sBuilding" class="form-select"><option value="">Select a building…</option></select></div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Space Name *</label><input type="text" id="sName" class="form-input" placeholder="e.g. CS Theatre"/></div>
-                <div class="form-group"><label class="form-label">Short Code</label><input type="text" id="sShort" class="form-input" placeholder="e.g. MCLT" maxlength="8"/></div>
-              </div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Type</label>
-                  <select id="sType" class="form-select">
-                    <option value="lecture_hall">Lecture Hall</option><option value="theatre">Lecture Theatre</option>
-                    <option value="lab">Lab</option><option value="office">Office</option>
-                    <option value="library">Library</option><option value="hall">General Hall</option><option value="other">Other</option>
-                  </select>
-                </div>
-                <div class="form-group"><label class="form-label">Floor</label><input type="number" id="sFloor" class="form-input" placeholder="1" min="0" value="1"/></div>
-              </div>
-              <div class="form-group"><label class="form-label">Capacity</label><input type="number" id="sCapacity" class="form-input" placeholder="e.g. 200" min="1"/></div>
-              <div class="form-group"><label class="form-label">Description</label><textarea id="sDesc" class="form-textarea" rows="2" placeholder="Optional details…"></textarea></div>
-              <div class="form-actions">
-                <button class="btn-primary" id="saveSpaceBtn">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                  Add Space
-                </button>
-              </div>
-              <div class="feedback-msg" id="spaceFeedback"></div>
+        <div class="form-two-col">
+          <div class="form-fields-col">
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Building Name *</label><input type="text" id="fName" class="form-input" placeholder="e.g. Main Library"/></div>
+              <div class="form-group"><label class="form-label">Short Code</label><input type="text" id="fShort" class="form-input" placeholder="e.g. LIB" maxlength="8"/></div>
             </div>
-            <div>
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.75rem;">
-                <div class="form-label" style="margin:0;">Saved Spaces</div>
-                <select id="sFilterBuilding" class="form-select" style="font-size:.8rem;padding:.4rem .75rem;width:auto;"><option value="">All buildings</option></select>
-              </div>
-              <div class="table-wrap">
-                <table class="admin-table"><thead><tr><th>Space</th><th>Code</th><th>Type</th><th>Building</th><th>Floor</th><th>Capacity</th><th>Actions</th></tr></thead><tbody id="spacesTableBody"></tbody></table>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div><!-- /sec-spaces -->
-
-      <!-- ── DIRECTORY ─────────────────────────────────────────── -->
-      <div id="sec-directory" class="admin-section" style="display:none;">
-        <div class="dashboard-card">
-          <div class="card-head"><h3 class="card-title">Campus Directory</h3></div>
-          <div class="dir-tabs">
-            <button class="dir-tab active" data-dir="buildings">🏛️ Buildings</button>
-            <button class="dir-tab" data-dir="offices">👥 Offices</button>
-            <button class="dir-tab" data-dir="spaces">🗂️ Spaces</button>
-          </div>
-
-          <div id="dir-buildings" class="dir-section active">
-            <div class="dir-controls">
-              <input type="text" class="dir-search" id="dirBldSearch" placeholder="Search buildings…"/>
-              <select id="dirBldCat" class="form-select" style="width:auto;font-size:.85rem;">
-                <option value="">All categories</option>
-                <option value="academic">Academic</option><option value="faculty">Faculty</option>
-                <option value="administrative">Administrative</option><option value="department">Department</option>
-                <option value="facility">Facility</option><option value="student">Student</option>
+            <div class="form-group">
+              <label class="form-label">Category</label>
+              <select id="fCat" class="form-select">
+                <option value="faculty">Faculty</option><option value="department">Department</option>
+                <option value="facility">Facility</option><option value="academic">Academic</option>
+                <option value="administrative">Administrative</option>
               </select>
             </div>
-            <div class="table-wrap"><table class="admin-table"><thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Description</th><th>Coordinates</th><th>Actions</th></tr></thead><tbody id="dirBldBody"></tbody></table></div>
-          </div>
-
-          <div id="dir-offices" class="dir-section">
-            <div class="dir-controls">
-              <input type="text" class="dir-search" id="dirOffSearch" placeholder="Search offices…"/>
-              <select id="dirOffBuilding" class="form-select" style="width:auto;font-size:.85rem;"><option value="">All buildings</option></select>
+            <div class="form-group"><label class="form-label">Description</label><textarea id="fDesc" class="form-textarea" rows="3" placeholder="Brief description…"></textarea></div>
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Latitude *</label><input type="number" id="fLat" class="form-input" placeholder="e.g. 7.7266" step="0.0001"/></div>
+              <div class="form-group"><label class="form-label">Longitude *</label><input type="number" id="fLng" class="form-input" placeholder="e.g. 8.5580" step="0.0001"/></div>
             </div>
-            <div class="table-wrap"><table class="admin-table"><thead><tr><th>Office</th><th>Department</th><th>Building</th><th>Floor</th><th>Contact</th><th>Actions</th></tr></thead><tbody id="dirOffBody"></tbody></table></div>
-          </div>
-
-          <div id="dir-spaces" class="dir-section">
-            <div class="dir-controls">
-              <input type="text" class="dir-search" id="dirSpcSearch" placeholder="Search spaces…"/>
-              <select id="dirSpcBuilding" class="form-select" style="width:auto;font-size:.85rem;"><option value="">All buildings</option></select>
-              <select id="dirSpcType" class="form-select" style="width:auto;font-size:.85rem;">
-                <option value="">All types</option><option value="lecture_hall">Lecture Hall</option>
-                <option value="theatre">Theatre</option><option value="lab">Lab</option>
-                <option value="library">Library</option><option value="hall">Hall</option><option value="other">Other</option>
-              </select>
+            <div class="form-group"><label class="form-label">Number of Floors</label><input type="number" id="fFloors" class="form-input" placeholder="1" min="1" max="50" value="1"/></div>
+            <div class="tip-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/><path d="M12 16v-4M12 8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              Click anywhere on the map picker to auto-fill latitude &amp; longitude.
             </div>
-            <div class="table-wrap"><table class="admin-table"><thead><tr><th>Space</th><th>Code</th><th>Type</th><th>Building</th><th>Floor</th><th>Capacity</th><th>Actions</th></tr></thead><tbody id="dirSpcBody"></tbody></table></div>
+            <div class="form-actions">
+              <button class="btn-primary" id="submitBtn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                Add Building
+              </button>
+            </div>
+            <div class="feedback-msg" id="feedbackMsg"></div>
+          </div>
+          <div class="map-picker-col">
+            <div class="form-label" style="margin-bottom:.75rem;">Click to Pick Location</div>
+            <div id="pickerMap" class="picker-map"></div>
+            <p class="picker-hint">Selected: <span id="pickerCoords" style="font-weight:600;color:var(--text);">none</span></p>
           </div>
         </div>
-      </div><!-- /sec-directory -->
+      </div>
 
-      <!-- ── ROUTES ────────────────────────────────────────────── -->
-      <div id="sec-routes" class="admin-section" style="display:none;">
-        <div class="dashboard-card" id="routeSection">
-          <div class="card-head">
-            <h3 class="card-title">Footpath Routes</h3>
-            <p style="font-size:.8rem;color:var(--text-3);">Click points on the map to draw walking routes between buildings</p>
+      <div class="dashboard-card">
+        <div class="card-head">
+          <h3 class="card-title">All Buildings</h3>
+          <input type="text" id="tableSearch" class="table-search-input" placeholder="Search buildings…"/>
+        </div>
+        <div class="table-wrap">
+          <table class="admin-table" id="buildingsTable">
+            <thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Coordinates</th><th>Floors</th><th>Actions</th></tr></thead>
+            <tbody id="tableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div><!-- /sec-buildings -->
+
+    <!-- ── OFFICES ───────────────────────────────────────────── -->
+    <div id="sec-offices" class="admin-section" style="display:none;">
+      <div class="dashboard-card" id="officesSection">
+        <div class="card-head">
+          <h3 class="card-title">Add / Edit Office</h3>
+          <button class="btn-ghost" id="cancelOfficeBtn" hidden>Cancel</button>
+        </div>
+        <div class="form-two-col">
+          <div class="form-fields-col">
+            <div class="form-group"><label class="form-label">Building *</label><select id="oBuilding" class="form-select"><option value="">Select a building…</option></select></div>
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Office Name *</label><input type="text" id="oName" class="form-input" placeholder="e.g. HOD Computer Science"/></div>
+              <div class="form-group"><label class="form-label">Department</label><input type="text" id="oDept" class="form-input" placeholder="e.g. Computer Science"/></div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Floor</label><input type="number" id="oFloor" class="form-input" placeholder="1" min="0" value="1"/></div>
+              <div class="form-group"><label class="form-label">Contact / Phone</label><input type="text" id="oContact" class="form-input" placeholder="e.g. 08012345678"/></div>
+            </div>
+            <div class="form-group"><label class="form-label">Description</label><textarea id="oDesc" class="form-textarea" rows="2" placeholder="Optional extra info…"></textarea></div>
+            <div class="form-actions">
+              <button class="btn-primary" id="saveOfficeBtn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                Add Office
+              </button>
+            </div>
+            <div class="feedback-msg" id="officeFeedback"></div>
           </div>
-          <div class="form-two-col">
-            <div class="form-fields-col">
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">From Building *</label><select id="rFrom" class="form-select"></select></div>
-                <div class="form-group"><label class="form-label">To Building *</label><select id="rTo" class="form-select"></select></div>
-              </div>
-              <div class="form-group"><label class="form-label">Instructions</label><textarea id="rInstruction" class="form-textarea" rows="2" placeholder="e.g. Walk past the fountain, turn left at the Science block…"></textarea></div>
-              <div class="form-row-2">
-                <div class="form-group"><label class="form-label">Landmarks</label><input type="text" id="rLandmarks" class="form-input" placeholder="e.g. Fountain, Clock Tower"/></div>
-                <div class="form-group"><label class="form-label">Walk Time (mins)</label><input type="number" id="rWalkMins" class="form-input" placeholder="5" min="1"/></div>
-              </div>
-              <div class="tip-box">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/><path d="M12 16v-4M12 8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                Click on the map to add waypoints along the footpath. Click existing points to remove them.
-              </div>
-              <div style="display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;">
-                <button class="btn-primary" id="saveRouteBtn">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                  Save Route
-                </button>
-                <button class="btn-secondary" id="clearRouteBtn">Clear Points</button>
-                <span style="font-size:.8rem;color:var(--text-3);"><span id="waypointCount">0</span> waypoints</span>
-              </div>
-              <div class="feedback-msg" id="routeFeedback"></div>
-              <div style="margin-top:1.5rem;">
-                <div style="font-size:.75rem;font-weight:700;color:var(--text-3);text-transform:uppercase;letter-spacing:.06em;margin-bottom:.75rem;">Saved Routes</div>
-                <div id="savedRoutesList" style="display:flex;flex-direction:column;gap:.5rem;"></div>
-              </div>
-            </div>
-            <div class="map-picker-col">
-              <div class="form-label" style="margin-bottom:.75rem;">Click to Draw Footpath</div>
-              <div id="routeMap" class="picker-map"></div>
-              <p class="picker-hint">Green dots = waypoints · Dashed line = route preview</p>
-            </div>
+          <div class="table-wrap">
+            <div class="form-label" style="margin:0;">Saved Offices</div>
+            <select id="oFilterBuilding" class="form-select" style="font-size:.8rem;padding:.4rem .75rem;width:auto;"><option value="">All buildings</option></select>
+            <table class="admin-table"><thead><tr><th>Office</th><th>Department</th><th>Building</th><th>Floor</th><th>Contact</th><th>Actions</th></tr></thead><tbody id="officesTableBody"></tbody></table>
           </div>
         </div>
-      </div><!-- /sec-routes -->
-    </div><!-- /admin-content -->
+      </div>
+    </div><!-- /sec-offices -->
+
+    <!-- ── SPACES ────────────────────────────────────────────── -->
+    <div id="sec-spaces" class="admin-section" style="display:none;">
+      <div class="dashboard-card" id="spacesSection">
+        <div class="card-head">
+          <h3 class="card-title">Add / Edit Space</h3>
+          <button class="btn-ghost" id="cancelSpaceBtn" hidden>Cancel</button>
+        </div>
+        <div class="form-two-col">
+          <div class="form-fields-col">
+            <div class="form-group"><label class="form-label">Building *</label><select id="sBuilding" class="form-select"><option value="">Select a building…</option></select></div>
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Space Name *</label><input type="text" id="sName" class="form-input" placeholder="e.g. CS Theatre"/></div>
+              <div class="form-group"><label class="form-label">Short Code</label><input type="text" id="sShort" class="form-input" placeholder="e.g. MCLT" maxlength="8"/></div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group"><label class="form-label">Type</label>
+                <select id="sType" class="form-select">
+                  <option value="lecture_hall">Lecture Hall</option><option value="theatre">Lecture Theatre</option>
+                  <option value="lab">Lab</option><option value="office">Office</option>
+                  <option value="library">Library</option><option value="hall">General Hall</option><option value="other">Other</option>
+                </select>
+              </div>
+              <div class="form-group"><label class="form-label">Floor</label><input type="number" id="sFloor" class="form-input" placeholder="1" min="0" value="1"/></div>
+            </div>
+            <div class="form-group"><label class="form-label">Capacity</label><input type="number" id="sCapacity" class="form-input" placeholder="e.g. 200" min="1"/></div>
+            <div class="form-group"><label class="form-label">Description</label><textarea id="sDesc" class="form-textarea" rows="2" placeholder="Optional details…"></textarea></div>
+            <div class="form-actions">
+              <button class="btn-primary" id="saveSpaceBtn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                Add Space
+              </button>
+            </div>
+            <div class="feedback-msg" id="spaceFeedback"></div>
+          </div>
+          <div class="table-wrap">
+              <div class="form-label" style="margin:0;">Saved Spaces</div>
+              <select id="sFilterBuilding" class="form-select" style="font-size:.8rem;padding:.4rem .75rem;width:auto;"><option value="">All buildings</option></select>
+              <table class="admin-table"><thead><tr><th>Space</th><th>Code</th><th>Type</th><th>Building</th><th>Floor</th><th>Capacity</th><th>Actions</th></tr></thead><tbody id="spacesTableBody"></tbody></table>
+          </div>
+        </div>
+      </div>
+    </div><!-- /sec-spaces -->
+
+    <!-- ── DIRECTORY ─────────────────────────────────────────── -->
+    <div id="sec-directory" class="admin-section" style="display:none;">
+      <div class="dashboard-card">
+        <div class="card-head"><h3 class="card-title">Campus Directory</h3></div>
+        <div class="dir-tabs">
+          <button class="dir-tab active" data-dir="buildings">🏛️ Buildings</button>
+          <button class="dir-tab" data-dir="offices">👥 Offices</button>
+          <button class="dir-tab" data-dir="spaces">🗂️ Spaces</button>
+        </div>
+
+        <div id="dir-buildings" class="dir-section active">
+          <div class="dir-controls">
+            <input type="text" class="dir-search" id="dirBldSearch" placeholder="Search buildings…"/>
+            <select id="dirBldCat" class="form-select" style="width:auto;font-size:.85rem;">
+              <option value="">All categories</option>
+              <option value="academic">Academic</option><option value="faculty">Faculty</option>
+              <option value="administrative">Administrative</option><option value="department">Department</option>
+              <option value="facility">Facility</option>
+            </select>
+          </div>
+          <div class="table-wrap"><table class="admin-table"><thead><tr><th>Name</th><th>Code</th><th>Category</th><th>Description</th><th>Coordinates</th><th>Actions</th></tr></thead><tbody id="dirBldBody"></tbody></table></div>
+        </div>
+
+        <div id="dir-offices" class="dir-section">
+          <div class="dir-controls">
+            <input type="text" class="dir-search" id="dirOffSearch" placeholder="Search offices…"/>
+            <select id="dirOffBuilding" class="form-select" style="width:auto;font-size:.85rem;"><option value="">All buildings</option></select>
+          </div>
+          <div class="table-wrap"><table class="admin-table"><thead><tr><th>Office</th><th>Department</th><th>Building</th><th>Floor</th><th>Contact</th><th>Actions</th></tr></thead><tbody id="dirOffBody"></tbody></table></div>
+        </div>
+
+        <div id="dir-spaces" class="dir-section">
+          <div class="dir-controls">
+            <input type="text" class="dir-search" id="dirSpcSearch" placeholder="Search spaces…"/>
+            <select id="dirSpcBuilding" class="form-select" style="width:auto;font-size:.85rem;"><option value="">All buildings</option></select>
+            <select id="dirSpcType" class="form-select" style="width:auto;font-size:.85rem;">
+              <option value="">All types</option><option value="lecture_hall">Lecture Hall</option>
+              <option value="theatre">Theatre</option><option value="lab">Lab</option>
+              <option value="library">Library</option><option value="hall">Hall</option><option value="other">Other</option>
+            </select>
+          </div>
+          <div class="table-wrap"><table class="admin-table"><thead><tr><th>Space</th><th>Code</th><th>Type</th><th>Building</th><th>Floor</th><th>Capacity</th><th>Actions</th></tr></thead><tbody id="dirSpcBody"></tbody></table></div>
+        </div>
+      </div>
+    </div><!-- /sec-directory -->
+
+    <div id="sec-paths" class="admin-section" style="display:none;">
+      <div class="dashboard-card">
+        <div class="card-head">
+          <h3 class="card-title">Path Network Editor</h3>
+          <div style="display:flex;gap:.5rem;align-items:center;">
+            <span class="path-mode-label" id="pathModeLabel">Mode: Place Node</span>
+            <button class="btn-secondary" id="togglePathMode">Switch to Connect Mode</button>
+          </div>
+        </div>
+
+        <div class="tip-box" id="pathTip">
+          Click anywhere on the map to place a junction node. Click an existing node to delete it.
+        </div>
+
+        <div style="display:flex;gap:1rem;margin-bottom:1rem;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:.4rem;font-size:.82rem;color:var(--text-3);">
+            <input type="checkbox" id="snapToBuilding" /> Snap to nearest building entrance
+          </label>
+          <span style="font-size:.82rem;color:var(--text-3);">
+            Nodes: <strong id="nodeCount">0</strong> · 
+            Edges: <strong id="edgeCount">0</strong>
+          </span>
+        </div>
+
+        <div id="pathMap" style="width:100%;height:500px;border-radius:var(--radius);overflow:hidden;"></div>
+
+        <div style="margin-top:1rem;display:flex;gap:.5rem;">
+          <button class="btn-primary" id="savePathNetwork">Save Network</button>
+          <button class="btn-ghost" id="deleteLastNode">Undo Last Node</button>
+        </div>
+
+        <div class="feedback-msg" id="pathFeedback"></div>
+      </div>
+      </div>
   </main>
 
   <script>
     const INITIAL_BUILDINGS = {{ buildings | tojson }};
 
     // ── Section navigation ────────────────────────────────────
-    const sections = ['dashboard','buildings','offices','spaces','directory','routes'];
+    const sections = ['dashboard','buildings','offices','spaces','directory','paths'];
     function navTo(sec, dirTab) {
       sections.forEach(s => {
         const el=document.getElementById('sec-'+s);
@@ -468,6 +412,19 @@
       document.getElementById('mainTitle').textContent = sec.charAt(0).toUpperCase()+sec.slice(1);
       if(sec==='directory' && dirTab) activateDirTab(dirTab);
       window.scrollTo(0,0);
+
+      const SECTION_TITLES = {
+        // ... existing ones
+        paths: 'Path Network Editor',
+      };
+
+      // Inside navTo, after showing the section:
+      if (sec === 'paths') {
+        setTimeout(() => {
+          if (pathMap) google.maps.event.trigger(pathMap, 'resize');
+          initPathEditor();
+        }, 50);
+      }
     }
 
     document.querySelectorAll('.admin-nav-item[data-section]').forEach(item => {
@@ -483,63 +440,23 @@
       tab.onclick = () => activateDirTab(tab.dataset.dir);
     });
 
-      
-      // Sidebar toggle
-      // Source - https://stackoverflow.com/a/23230280
-      // Posted by givanse, modified by community. See post 'Timeline' for change history
-      // Retrieved 2026-06-18, License - CC BY-SA 4.0
+    const sidebar = document.getElementById('adminSidebar');
+    const button = document.getElementById('SidebarToggle');
+    const navCollapse = document.getElementById('adminNav');
 
-      const sidebar = document.getElementById('adminSidebar');
-      const button = document.getElementById('SidebarToggle');
-
-      document.addEventListener('touchstart', handleTouchStart, false);        
-      document.addEventListener('touchmove', handleTouchMove, false);
-
-      var xDown = null;                                                        
-      var yDown = null;
-
-      function getTouches(evt) {
-        return evt.touches ||             // browser API
-          evt.originalEvent.touches; // jQuery
-        }                                                     
-                                                                            
-      function handleTouchStart(evt) {
-        const firstTouch = getTouches(evt)[0];                                      
-        xDown = firstTouch.clientX;                                      
-        yDown = firstTouch.clientY;                                      
-      };                                                
-                                                                          
-      function handleTouchMove(evt) {
-        if ( ! xDown || ! yDown ) {
-          return;
-        }
-
-        var xUp = evt.touches[0].clientX;                                    
-        var yUp = evt.touches[0].clientY;
-
-        var xDiff = xDown - xUp;
-        var yDiff = yDown - yUp;
-                                                                          
-        if ( Math.abs( xDiff ) > Math.abs( yDiff ) ) {/*most significant*/
-          if (xDiff > 0) {
-            // Swipe left → close
-            sidebar.classList.add('collapsed');
-            button.classList.add('collapsed');
-          } else {
-            // Swipe right → open
-            sidebar.classList.remove('collapsed');
-            button.classList.remove('collapsed');
-          }
-        xDown = null;
-        yDown = null;                                             
-      };
-
-      function toggleSidebar() {
-        sidebar.classList.toggle('collapsed');
-        button.classList.toggle('collapsed');
+    navCollapse.addEventListener('click', (e) => {
+      if (e.target.closest('.admin-nav-item')) {
+        sidebar.classList.add('collapsed');
+        button.classList.add('collapsed');
       }
-      document.getElementById('SidebarToggle').onclick = toggleSidebar;
+    });
+
+    function toggleSidebar() {
+      sidebar.classList.toggle('collapsed');
+      button.classList.toggle('collapsed');
     }
+    document.getElementById('SidebarToggle').onclick = toggleSidebar;
+
   </script>
   <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyCED3fpvbp816zdBXugtHt8TLs8-u7Y3XQ&libraries=marker&v=beta&callback=initMap" async defer></script>
   <script src="{{ url_for('static', filename='js/admin.js') }}"></script>

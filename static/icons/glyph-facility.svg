@@ -1,0 +1,20 @@
+<svg width="222" height="222" viewBox="0 0 222 222" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M169.816 76.6838C169.816 107.437 143.288 132.368 110.565 132.368C77.8426 132.368 51.3154 107.437 51.3154 76.6838C51.3154 45.9305 77.8426 21 110.565 21C143.288 21 169.816 45.9305 169.816 76.6838Z" fill="#E62626"/>
+<path d="M165.076 98.0393L56.0205 98.099L110.603 200.966L165.076 98.0393Z" fill="#E62626"/>
+<path d="M149.567 78C149.567 99.5391 132.106 117 110.567 117C89.0275 117 71.5666 99.5391 71.5666 78C71.5666 56.4609 89.0275 39 110.567 39C132.106 39 149.567 56.4609 149.567 78Z" fill="white"/>
+<circle cx="81.5" cy="54.5" r="8.5" fill="black"/>
+<path d="M92.9926 48.6471L96.4394 48.0393" stroke="black" stroke-width="3.5" stroke-linecap="round"/>
+<path d="M72 66.1213L74.1213 64" stroke="black" stroke-width="3.5" stroke-linecap="round"/>
+<path d="M82 66V69.5" stroke="black" stroke-width="3.5" stroke-linecap="round"/>
+<path d="M91 64L93.1213 66.1213" stroke="black" stroke-width="3.5" stroke-linecap="round"/>
+<path d="M97.456 57.509L93.9693 57.204" stroke="black" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="135" cy="63" r="16.5" stroke="black" stroke-width="3"/>
+<circle cx="139" cy="93" r="8" fill="black"/>
+<line x1="75.5" y1="110.5" x2="146.5" y2="110.5" stroke="black" stroke-width="3" stroke-linecap="round"/>
+<line x1="135.5" y1="65.5" x2="135.5" y2="108.5" stroke="black" stroke-width="3" stroke-linecap="round"/>
+<line x1="136.192" y1="71.8874" x2="139.887" y2="68.8079" stroke="black" stroke-width="3" stroke-linecap="round"/>
+<path d="M73 86C73 82.6863 75.6863 80 79 80H116C119.314 80 122 82.6863 122 86V86C122 87.6569 120.657 89 119 89H76C74.3431 89 73 87.6569 73 86V86Z" fill="black"/>
+<path d="M73 97C73 94.2386 75.2386 92 78 92H117C119.761 92 122 94.2386 122 97V99C122 100.105 121.105 101 120 101H75C73.8954 101 73 100.105 73 99V97Z" fill="black"/>
+<line x1="81.5" y1="89" x2="81.5" y2="110" stroke="black" stroke-width="3"/>
+<line x1="112.5" y1="89" x2="112.5" y2="110" stroke="black" stroke-width="3"/>
+</svg>

@@ -1,20 +1,16 @@
-/* ── CampusFind Map Page — Google Maps ───────────────────── */
-
-const CAT_EMOJI = {
-  academic:       '📚',
-  faculty:        '🏗️',
-  administrative: '🏛️',
-  student:        '🎓',
-  facility:       '🏋️',
-  building:       '🏢',
-  department:     '🏫',
+const GLYPH_ICONS = {
+  academic:       'static/icons/glyph-academic.svg',
+  faculty:        'static/icons/glyph-faculty.svg',
+  administrative: 'static/icons/glyph-administrative.svg',
+  facility:       'static/icons/glyph-facility.svg',
+  building:       'static/icons/glyph-building.svg',
+  department:     'static/icons/glyph-department.svg',
 };
 
 const CAT_COLORS = {
   academic:       '#5b8dee',
   faculty:        '#f5a623',
   administrative: '#3ecf8e',
-  student:        '#c084fc',
   facility:       '#f56565',
   building:       '#9899a8',
   department:     '#f59e0b',
@@ -28,6 +24,12 @@ const FROM_LAT   = parseFloat(urlParams.get('fromlat'));
 const FROM_LNG   = parseFloat(urlParams.get('fromlng'));
 const hasFromLoc = !isNaN(FROM_LAT) && !isNaN(FROM_LNG);
 
+const STOPS_PARAM = urlParams.get('stops');
+const STOP_IDS = STOPS_PARAM
+  ? STOPS_PARAM.split(',').map(Number).filter(n => !isNaN(n))
+  : [];
+let multiRoutePolylines = [];
+
 let map;
 let markersById      = {};
 let activeInfoWindow = null;
@@ -40,7 +42,8 @@ function initMap() {
   map = new google.maps.Map(document.getElementById('map'), {
     center:            DEFAULT_CENTER,
     zoom:              DEFAULT_ZOOM,
-    mapTypeId:         'roadmap',
+    mapTypeId:         'satellite',
+    mapId:             'cba0f345bbc76ac2a52f94c3',
     disableDefaultUI:  false,
     zoomControl:       true,
     mapTypeControl:    false,
@@ -52,8 +55,7 @@ function initMap() {
     ],
   });
 
-  BUILDINGS.forEach(b => addMarker(b, HIGHLIGHT_ID && b.id === HIGHLIGHT_ID));
-
+  BUILDINGS.forEach(b => addMarker(b, (HIGHLIGHT_ID && b.id === HIGHLIGHT_ID) || STOP_IDS.includes(b.id)));
   if (HIGHLIGHT_ID && hasFromLoc) {
     const target = BUILDINGS.find(b => b.id === HIGHLIGHT_ID);
     if (target) {
@@ -74,37 +76,86 @@ function initMap() {
       }, 400);
     }
   }
+  if (STOP_IDS.length >= 2) {
+    setTimeout(() => drawMultiStopRoute(STOP_IDS), 400);
+  }
+  getUserLocation()
 }
+
+function getUserLocation() {
+  if (!navigator.geolocation) {
+    alert('Geolocation is not supported by your browser.');
+    return;
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    position => {
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+
+      // Place or update user marker
+      if (userMarker) userMarker.map = null;
+
+      const dot = document.createElement('div');
+        dot.style.cssText = `
+          width: 16px; height: 16px;
+          background: #3b82f6;
+          border: 1px solid white;
+          border-radius: 50%;
+          box-shadow: 0 0 0 4px rgba(59,130,246,.3);
+        `;
+        userMarker = new google.maps.marker.AdvancedMarkerElement({
+          position: { lat, lng },
+          map,
+          title: 'You are here',
+          content: dot,
+      });
+
+      map.panTo({ lat, lng });
+      map.setZoom(18);
+
+      // Find nearest node and connect
+      findNearestNode(lat, lng);
+    },
+    error => {
+      console.error('Geolocation error:', error);
+      alert('Could not get your location. Please allow location access.');
+    },
+    { enableHighAccuracy: true, timeout: 8000 }
+  );
+}
+
 
 // ── Markers ───────────────────────────────────────────────
-function makeIcon(building, highlighted) {
-  const color = highlighted ? '#16a34a' : (CAT_COLORS[building.category] || '#9899a8');
-  const size  = highlighted ? 44 : 36;
-  const emoji = CAT_EMOJI[building.category] || '🏢';
-  const ring  = highlighted
-    ? `<circle cx="${size/2}" cy="${size/2}" r="${size/2 - 1}" fill="none" stroke="#16a34a" stroke-width="3" opacity=".4"/>`
-    : '';
-  return {
-    url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
-      <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" xmlns="http://www.w3.org/2000/svg">
-        ${ring}
-        <circle cx="${size/2}" cy="${size/2}" r="${size/2 - 4}" fill="${color}" stroke="white" stroke-width="2"/>
-        <text x="${size/2}" y="${size/2 + 6}" text-anchor="middle" font-size="15" font-family="sans-serif">${emoji}</text>
-      </svg>`)}`,
-    scaledSize: new google.maps.Size(size, size),
-    anchor:     new google.maps.Point(size / 2, size / 2),
-  };
-}
-
 function addMarker(building, highlighted = false) {
-  const marker = new google.maps.Marker({
-    position:  { lat: building.latitude, lng: building.longitude },
+  const color = highlighted ? '#16a34a' : (CAT_COLORS[building.category] || '#9899a8');
+  const iconSrc = GLYPH_ICONS[building.category] || 'static/icons/glyph-facility.svg';
+
+  const pin = document.createElement('div');
+  pin.style.cssText = `
+    width: ${highlighted ? 44 : 36}px;
+    height: ${highlighted ? 44 : 36}px;
+    background: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform .2s ease;
+    ${highlighted ? 'animation: markerPulse 2s ease infinite;' : ''}
+  `;
+
+  const img = document.createElement('img');
+  img.src = iconSrc;
+  img.style.width = highlighted ? '3.75rem' : '3rem';
+  img.style.height = highlighted ? '3.75rem' : '3rem';
+  pin.appendChild(img);
+
+  const marker = new google.maps.marker.AdvancedMarkerElement({
+    position: { lat: building.latitude, lng: building.longitude },
     map,
-    title:     building.name,
-    icon:      makeIcon(building, highlighted),
-    animation: highlighted ? google.maps.Animation.BOUNCE : null,
+    title: building.name,
+    content: pin,
   });
-  if (highlighted) setTimeout(() => marker.setAnimation(null), 2100);
 
   const iw = new google.maps.InfoWindow({
     content: `
@@ -115,7 +166,7 @@ function addMarker(building, highlighted = false) {
       </div>`,
   });
 
-  marker.addListener('click', () => {
+  marker.addListener('gmp-click', () => {
     if (activeInfoWindow) activeInfoWindow.close();
     iw.open(map, marker);
     activeInfoWindow = iw;
@@ -130,21 +181,21 @@ function addMarker(building, highlighted = false) {
 // ── Route drawing ─────────────────────────────────────────
 function drawRoute(fromLat, fromLng, toBuilding) {
   if (routePolyline) routePolyline.setMap(null);
-  if (userMarker)    userMarker.setMap(null);
+  if (userMarker)    userMarker.map = null;
 
-  userMarker = new google.maps.Marker({
-    position: { lat: fromLat, lng: fromLng },
-    map,
-    title: 'You are here',
-    icon: {
-      url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
-        <svg width="20" height="20" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
-          <circle cx="10" cy="10" r="9" fill="#3b82f6" stroke="white" stroke-width="2"/>
-          <circle cx="10" cy="10" r="4" fill="white"/>
-        </svg>`)}`,
-      scaledSize: new google.maps.Size(20, 20),
-      anchor:     new google.maps.Point(10, 10),
-    },
+  const dot = document.createElement('div');
+    dot.style.cssText = `
+      width: 16px; height: 16px;
+      background: #3b82f6;
+      border: 1px solid white;
+      border-radius: 50%;
+      box-shadow: 0 0 0 4px rgba(59,130,246,.3);
+    `;
+    userMarker = new google.maps.marker.AdvancedMarkerElement({
+      position: { lat: fromLat, lng: fromLng },
+      map,
+      title: 'You are here',
+      content: dot,
   });
 
   routePolyline = new google.maps.Polyline({
@@ -152,14 +203,10 @@ function drawRoute(fromLat, fromLng, toBuilding) {
       { lat: fromLat,             lng: fromLng              },
       { lat: toBuilding.latitude, lng: toBuilding.longitude },
     ],
-    geodesic:      true,
-    strokeColor:   '#16a34a',
-    strokeOpacity: 0,
-    icons: [{
-      icon:   { path: 'M 0,-1 0,1', strokeOpacity: 1, scale: 4, strokeColor: '#16a34a', strokeWeight: 2.5 },
-      offset: '0',
-      repeat: '16px',
-    }],
+    geodesic: true,
+        strokeColor: '#0d2cddd3',
+        strokeOpacity: 0.8,
+        strokeweight: 9,
     map,
   });
 
@@ -167,6 +214,122 @@ function drawRoute(fromLat, fromLng, toBuilding) {
   bounds.extend({ lat: fromLat,             lng: fromLng              });
   bounds.extend({ lat: toBuilding.latitude, lng: toBuilding.longitude });
   map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+}
+
+async function drawMultiStopRoute(stopIds) {
+  if (routePolyline) routePolyline.setMap(null);
+  multiRoutePolylines.forEach(p => p.setMap(null));
+  multiRoutePolylines = [];
+
+  try {
+    const data = await fetch('/api/routes/multistop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stops: stopIds })
+    }).then(r => r.json());
+
+    if (data.error) {
+      console.error('Multistop route error:', data.error);
+      return;
+    }
+
+    const bounds = new google.maps.LatLngBounds();
+    data.segments.forEach(seg => {
+      const path = seg.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
+      const poly = new google.maps.Polyline({
+        path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
+        strokeWeight: 4, map,
+      });
+      multiRoutePolylines.push(poly);
+      path.forEach(p => bounds.extend(p));
+    });
+
+    map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+    updateStepCounter(data.total_distance_meters);
+  } catch (err) {
+    console.error('Failed to draw multi-stop route:', err);
+  }
+}
+
+async function findNearestNode(userLat, userLng) {
+  try {
+    const nodes = await fetch('/api/path/nodes').then(r => r.json());
+
+    if (!nodes.length) return;
+
+    // Find the nearest node using Haversine
+    const nearest = nodes.reduce((best, node) => {
+      const d = calcDistance(userLat, userLng, node.latitude, node.longitude);
+      return d < best.dist ? { node, dist: d } : best;
+    }, { node: null, dist: Infinity });
+
+    if (!nearest.node) return;
+
+    // Draw a connector line from user to nearest node
+    if (routePolyline) routePolyline.setMap(null);
+
+    routePolyline = new google.maps.Polyline({
+      path: [
+        { lat: userLat,                   lng: userLng },
+        { lat: nearest.node.latitude,     lng: nearest.node.longitude },
+      ],
+      geodesic: true,
+      strokeColor: '#3b82f6',
+      strokeOpacity: 0.6,
+      strokeWeight: 2,
+      icons: [{
+        icon: {
+          path: 'M 0,-1 0,1',
+          strokeOpacity: 1,
+          scale: 3,
+          strokeColor: '#3b82f6',
+          strokeWeight: 2,
+        },
+        offset: '0',
+        repeat: '10px',
+      }],
+      map,
+    });
+
+    console.log(`Nearest node: ${nearest.node.name || 'Node ' + nearest.node.id} (${Math.round(nearest.dist)}m away)`);
+
+    return nearest.node;
+  } catch (err) {
+    console.error('Failed to find nearest node:', err);
+  }
+}
+
+function getLocationAsFromId() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) { resolve(null); return; }
+    navigator.geolocation.getCurrentPosition(async position => {
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+
+      if (userMarker) userMarker.map = null;
+      const dot = document.createElement('div');
+        dot.style.cssText = `
+          width: 16px; height: 16px;
+          background: #3b82f6;
+          border: 3px solid white;
+          border-radius: 50%;
+          box-shadow: 0 0 0 4px rgba(59,130,246,.3);
+        `;
+        userMarker = new google.maps.marker.AdvancedMarkerElement({
+          position: { lat, lng },
+          map,
+          title: 'You are here',
+          content: dot,
+      });
+
+      const nearest = BUILDINGS.reduce((best, b) => {
+        const d = calcDistance(lat, lng, b.latitude, b.longitude);
+        return d < best.dist ? { b, dist: d } : best;
+      }, { b: null, dist: Infinity });
+
+      resolve(nearest.b ? nearest.b.id : null);
+    }, () => resolve(null), { enableHighAccuracy: true, timeout: 6000 });
+  });
 }
 
 function calcDistance(lat1, lng1, lat2, lng2) {
@@ -207,7 +370,7 @@ async function openDetail(building) {
           <div class="space-item">
             <span class="space-type-tag">${s.space_type}</span>
             <div>
-              <div style="font-weight:600;color:var(--text);font-size:.875rem;">${s.name}</div>
+              <div style="font-weight:600;color:var(--text);font-size:.7rem;">${s.name}</div>
               ${s.capacity ? `<div style="font-size:.78rem;color:var(--text-4);">Capacity: ${s.capacity}</div>` : ''}
             </div>
           </div>`).join('')
@@ -222,7 +385,7 @@ async function openDetail(building) {
             <div>
               <div style="font-weight:600;color:var(--text);font-size:.875rem;">${o.name}</div>
               <div style="font-size:.78rem;color:var(--text-4);">${o.department || ''}</div>
-              ${o.contact ? `<div style="font-size:.78rem;color:var(--accent);">${o.contact}</div>` : ''}
+              ${o.contact ? `<div style="font-size:.78rem;color:#64625f94;">${o.contact}</div>` : ''}
             </div>
           </div>`).join('')
       : '<p style="color:var(--text-4);font-size:.875rem;">No offices recorded.</p>';
@@ -267,10 +430,6 @@ dtabs.forEach(tab => {
   });
 });
 
-detailDirBtn.addEventListener('click', () => {
-  document.getElementById('dirTo').value = currentDetailBuilding?.id || '';
-});
-
 detailShareBtn.addEventListener('click', () => {
   if (!currentDetailBuilding) return;
   navigator.clipboard.writeText(
@@ -279,6 +438,47 @@ detailShareBtn.addEventListener('click', () => {
     detailShareBtn.textContent = '✓ Copied!';
     setTimeout(() => { detailShareBtn.textContent = 'Copy Coordinates'; }, 1800);
   });
+});
+
+detailDirBtn.addEventListener('click', () => {
+  // Open sidebar
+  sidebar.classList.remove('collapsed');
+  // Show the directions drawer
+  document.getElementById('navSearchWrap').classList.remove('hidden');
+  // Pre-fill destination
+  populateDropdowns().then(() => {
+    setupModalSearch('dirFromInput', 'dirFromId', 'dirFromDropdown');
+    setupModalSearch('dirToInput', 'dirToId', 'dirToDropdown');
+    document.getElementById('dirToInput').value = currentDetailBuilding.name;
+    document.getElementById('dirToId').value = currentDetailBuilding.id;
+    document.getElementById('dirFromInput').focus();
+  });
+});
+
+const detailArBtn = document.getElementById('detailArBtn');
+
+detailArBtn.addEventListener('click', () => {
+  if (!currentDetailBuilding) return;
+  window.location.href = `/ar?id=${currentDetailBuilding.id}`;
+});
+
+let usingMyLocation = true;
+
+document.getElementById('useLocationBtn').addEventListener('click', () => {
+  usingMyLocation = !usingMyLocation;
+  const fromWrap = document.getElementById('fromSearchWrap');
+  const btn = document.getElementById('useLocationBtn');
+
+  if (usingMyLocation) {
+    fromWrap.style.display = 'none';
+    btn.textContent = 'Search To & From';
+    btn.classList.add('active');
+  } else {
+    fromWrap.style.display = 'block';
+    btn.textContent = 'Use My Location';
+    btn.classList.remove('active');
+    document.getElementById('dirFromInput').focus();
+  }
 });
 
 const searchDropdown = document.getElementById('searchDropdown');
@@ -290,6 +490,12 @@ function highlightMatch(text, query) {
   return text.slice(0, idx)
     + `<span class="sd-match">${text.slice(idx, idx + query.length)}</span>`
     + text.slice(idx + query.length);
+}
+
+function focusBuilding(building) {
+  map.panTo({ lat: building.latitude, lng: building.longitude });
+  map.setZoom(18);
+  openDetail(building);
 }
 
 function showDropdown(query) {
@@ -314,7 +520,7 @@ function showDropdown(query) {
 
   searchDropdown.innerHTML = matches.map(b => `
     <div class="search-dropdown-item" data-id="${b.id}">
-      <div class="sd-icon">${CAT_EMOJI[b.category] || '🏢'}</div>
+      <div class="sd-icon">${GLYPH_ICONS[b.category] || '🏢'}</div>
       <div>
         <div class="sd-name">${highlightMatch(b.name, query)}</div>
         <div class="sd-meta">${b.category}${b.floor_count > 1 ? ' · ' + b.floor_count + ' floors' : ''}${b.short_name ? ' · ' + b.short_name : ''}</div>
@@ -334,6 +540,63 @@ function showDropdown(query) {
   });
 
   searchDropdown.classList.add('visible');
+}
+let modalBuildings = [];
+
+async function populateDropdowns() {
+  try {
+    const response = await fetch('/api/buildings');
+    modalBuildings = await response.json();
+  } catch (error) {
+    console.error('Could not load buildings:', error);
+  }
+}
+
+function setupModalSearch(inputId, hiddenId, dropdownId) {
+  const input = document.getElementById(inputId);
+  const hidden = document.getElementById(hiddenId);
+  const dropdown = document.getElementById(dropdownId);
+
+  input.addEventListener('input', () => {
+    const q = input.value.toLowerCase().trim();
+    hidden.value = '';
+    if (!q) { dropdown.innerHTML = ''; dropdown.classList.remove('visible'); return; }
+
+    const matches = modalBuildings.filter(b =>
+      b.name.toLowerCase().includes(q) ||
+      (b.short_name || '').toLowerCase().includes(q)
+    ).slice(0, 6);
+
+    if (!matches.length) {
+      dropdown.innerHTML = `<div class="modal-dropdown-empty">No results for "${input.value}"</div>`;
+      dropdown.classList.add('visible');
+      return;
+    }
+
+    dropdown.innerHTML = matches.map(b => `
+      <div class="modal-dropdown-item" data-id="${b.id}" data-name="${b.name}">
+        <span class="sd-name">${b.name}</span>
+      </div>
+    `).join('');
+
+    dropdown.querySelectorAll('.modal-dropdown-item').forEach(item => {
+      item.addEventListener('click', (e) => {
+        e.stopPropagation(); 
+        input.value = item.dataset.name;
+        hidden.value = item.dataset.id;
+        dropdown.innerHTML = '';
+        dropdown.classList.remove('visible');
+      });
+    });
+
+    dropdown.classList.add('visible');
+  });
+
+  document.addEventListener('click', e => {
+    if (!e.target.closest(`#${dropdownId}`) && !e.target.closest(`#${inputId}`)) {
+      dropdown.classList.remove('visible');
+    }
+  });
 }
 
 function hideDropdown() {
@@ -364,107 +627,133 @@ sidebarSearch.addEventListener('keydown', e => {
   }
 });
 
-// ── Directions panel ──────────────────────────────────────
-const dirPanel  = document.getElementById('dirPanel');
-const dirFrom   = document.getElementById('dirFrom');
-const dirTo     = document.getElementById('dirTo');
-const calcDir   = document.getElementById('calcDir');
-const dirResult = document.getElementById('dirResult');
-const dirClose  = document.getElementById('dirClose');
+const sidebar = document.getElementById('Sidebar');
+const openModal = document.getElementById('useModalBtn');
+const removemodal = document.getElementById('navSearchWrap');
 
-dirClose.addEventListener('click', () => {
-  document.getElementById('dirPanel').classList.remove('hidden');
+menuToggle.addEventListener('click', () => {
+    sidebar.classList.toggle('collapsed');
+    removemodal.classList.add('hidden');
 });
 
-calcDir.addEventListener('click', async () => {
-  const from = dirFrom.value;
-  const to   = dirTo.value;
-  if (!from || !to) return;
-  if (from === to) {
-    dirResult.hidden = false;
-    dirResult.innerHTML = '<em>Same building selected.</em>';
+// Initialize sidebar direction inputs on page load
+populateDropdowns().then(() => {
+  setupModalSearch('dirFromInput', 'dirFromId', 'dirFromDropdown');
+  setupModalSearch('dirToInput', 'dirToId', 'dirToDropdown');
+});
+
+document.getElementById('useModalBtn').addEventListener('click', () => {
+  sidebar.classList.remove('collapsed');
+  document.getElementById('dirToInput').focus();
+  document.getElementById('navSearchWrap').classList.toggle('hidden');
+});
+
+
+document.getElementById('modalBtn').addEventListener('click', async () => {
+  const toId = document.getElementById('dirToId').value;
+  if (!toId) {
+    showModalFeedback('Please select a destination.', 'warning');
     return;
   }
 
-  const origText      = calcDir.textContent;
-  calcDir.textContent = 'Calculating…';
-  calcDir.disabled    = true;
+  const btn = document.getElementById('modalBtn');
+  btn.disabled = true;
+
+  let fromId;
+
+  if (usingMyLocation) {
+    showModalFeedback('Getting your location…', 'warning');
+    fromId = await getLocationAsFromId();
+    if (!fromId) {
+      showModalFeedback('Could not get your location. Try searching a building instead.', 'warning');
+      btn.disabled = false;
+      return;
+    }
+  } else {
+    fromId = document.getElementById('dirFromId').value;
+    if (!fromId) {
+      showModalFeedback('Please select a starting building.', 'warning');
+      btn.disabled = false;
+      return;
+    }
+  }
+
+  if (fromId === toId) {
+    showModalFeedback('Start and destination are the same building.', 'warning');
+    btn.disabled = false;
+    return;
+  }
 
   try {
-    const data  = await fetch(`/api/directions?from=${from}&to=${to}`).then(r => r.json());
-    const fromB = BUILDINGS.find(b => b.id == from);
-    const toB   = BUILDINGS.find(b => b.id == to);
+    const data = await fetch(`/api/directions?from=${fromId}&to=${toId}`).then(r => r.json());
 
-    const googleUrl  = `https://www.google.com/maps/dir/?api=1`
-      + `&origin=${fromB.latitude},${fromB.longitude}`
-      + `&destination=${toB.latitude},${toB.longitude}`
-      + `&travelmode=driving`;
-
-    const hasFootpath = data.waypoints?.length >= 2;
-
-    dirResult.hidden   = false;
-    dirResult.innerHTML = `
-      <div class="dist-badge">
-        <span class="badge">🚶 ${data.walk_minutes} min walk</span>
-        <span class="badge">📏 ${data.distance_meters}m</span>
-      </div>
-      <p style="margin-bottom:.75rem;">${data.instruction}</p>
-      ${data.landmarks ? `<p style="font-style:italic;font-size:.8rem;margin-bottom:.75rem;">Landmarks: ${data.landmarks}</p>` : ''}
-      <div style="display:flex;gap:.5rem;flex-wrap:wrap;">
-        <button class="tbl-btn ${hasFootpath ? 'tbl-edit' : ''}" id="walkBtn"
-          ${!hasFootpath ? 'style="opacity:.5;cursor:not-allowed;" title="No footpath saved yet"' : ''}>
-          🚶 ${hasFootpath ? 'Show Footpath' : 'No footpath saved'}
-        </button>
-        <button class="tbl-btn tbl-edit" id="driveBtn">
-          🚗 Get Driving Directions
-        </button>
-      </div>`;
-
-    // FIX 4: walkBtn now uses Google Maps Polyline, not Leaflet
-    document.getElementById('walkBtn').addEventListener('click', () => {
-      if (!hasFootpath) return;
-      if (routePolyline) routePolyline.setMap(null);
-      const path = data.waypoints.map(w => ({ lat: w.latitude, lng: w.longitude }));
+    // Draw route
+    if (routePolyline) routePolyline.setMap(null);
+    if (data.waypoints?.length >= 2) {
+      const path = data.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
       routePolyline = new google.maps.Polyline({
-        path,
-        geodesic:      true,
-        strokeColor:   '#16a34a',
-        strokeOpacity: 0,
-        icons: [{
-          icon:   { path: 'M 0,-1 0,1', strokeOpacity: 1, scale: 3, strokeColor: '#16a34a', strokeWeight: 3 },
-          offset: '0',
-          repeat: '12px',
-        }],
-        map,
+        path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
+        strokeWeight: 4, map,
       });
       const bounds = new google.maps.LatLngBounds();
       path.forEach(p => bounds.extend(p));
-      map.fitBounds(bounds, { top: 80, right: 60, bottom: 160, left: 60 });
-    });
+      map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+    } else {
+      const fromB = BUILDINGS.find(b => b.id == fromId);
+      const toB   = BUILDINGS.find(b => b.id == toId);
+      if (fromB && toB) {
+        routePolyline = new google.maps.Polyline({
+          path: [{ lat: fromB.latitude, lng: fromB.longitude }, { lat: toB.latitude, lng: toB.longitude }],
+          geodesic: true, strokeColor: '#f59e0b', strokeOpacity: 0.7, strokeWeight: 3, map,
+        });
+        const bounds = new google.maps.LatLngBounds();
+        bounds.extend({ lat: fromB.latitude, lng: fromB.longitude });
+        bounds.extend({ lat: toB.latitude, lng: toB.longitude });
+        map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+      }
+    }
 
-    document.getElementById('driveBtn').addEventListener('click', () => {
-      window.open(googleUrl, '_blank');
-    });
+    // Update step counter
+    updateStepCounter(data.distance_meters);
 
-  } catch {
-    dirResult.hidden    = false;
-    dirResult.innerHTML = '<em>Could not calculate directions.</em>';
+  } catch (err) {
+    console.error('Directions error:', err);
+    showModalFeedback('Could not get directions. Please try again.', 'warning');
   } finally {
-    calcDir.textContent = origText;
-    calcDir.disabled    = false;
+    btn.disabled = false;
   }
 });
 
+function showModalFeedback(msg, type) {
+  const el = document.getElementById('modalFeedback');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `modal-feedback ${type}`;
+  el.style.display = 'block';
+  setTimeout(() => el.style.display = 'none', 4000);
+}
 
-    const button = document.getElementById('menuToggle');
-    const sidebar = document.getElementById('Sidebar');
+function toggleTheme(){
+  document.documentElement.dataset.theme = localStorage.getItem('theme') || 'light';
+}
+toggleTheme();
 
-    function toggleSidebar() {
-      sidebar.classList.toggle('collapsed');
-    }
+// ── Step Counter ──────────────────────────────────────────
+let totalSteps = 0;
+const STEP_GOAL = 10000;
 
-    document.getElementById('menuToggle').onclick = toggleSidebar;
-    const modalBtn = document.getElementById('useModalBtn');
-    const modal = document.getElementById('dirPanel');
+function updateStepCounter(distanceMeters) {
+  const steps = Math.round(distanceMeters / 0.762); // avg stride 76.2cm
+  const calories = Math.round(steps * 0.04);
+  totalSteps += steps;
 
-    modalBtn.addEventListener('click', () => { modal.classList.toggle('hidden'); });
+  const counter = document.getElementById('stepCounter');
+  counter.style.display = 'block';
+
+  document.getElementById('stepCount').textContent = totalSteps.toLocaleString();
+  document.getElementById('stepMeta').textContent = `${distanceMeters}m · ${calories} cal`;
+}
+
+document.getElementById('stepClose').addEventListener('click', () => {
+  document.getElementById('stepCounter').style.display = 'none';
+});

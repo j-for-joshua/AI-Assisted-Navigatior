@@ -30,32 +30,46 @@
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-user-key-icon lucide-user-key"><path d="M20 11v6"/><path d="M20 13h2"/><path d="M3 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 2.072.578"/><circle cx="10" cy="7" r="4"/><circle cx="20" cy="19" r="2"/></svg>        
         <span class="nav-text">Admin</span>
       </button>
-      <button class="admin-nav-item" id="useModalBtn">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M9 9h6M9 12h6M9 15h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        <span class="nav-text">Use Modal</span>
+      <button class="admin-nav-item" id="useModalBtn" onclick="window.location.href='/schedule'">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-calendar-check-icon lucide-calendar-check"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg>
+        <span class="nav-text">Schedule a Hall</span>
+      </button>
+      <button class="admin-nav-item">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info-icon lucide-info"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+        <span class="nav-text">About</span>
       </button>
     </nav>
 
     <div class="sidebar-stats">
+      <div class="theme-bg">
+        <button class="theme-toggle" id="themeToggle">
+          <span class="moon"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon-star-icon lucide-moon-star"><path d="M18 5h4"/><path d="M20 3v4"/><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg></span>
+          <span class="sun"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun-icon lucide-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></span>
+        </button>
+      </div>
+      <script>
+        const themeBtn = document.getElementById('themeToggle');
+        themeBtn.addEventListener('click', () => { themeBtn.classList.toggle('light'); })
+      </script>
       <div class="stat-pill"><span id="statBuildings">—</span> Buildings</div>
       <div class="stat-pill"><span id="statSpaces">—</span> Spaces</div>
       <div class="stat-pill"><span id="statOffices">—</span> Offices</div>
-      <div class="ai-input-hint">Moses Orshio Adasu University</div>
+      <div class="input-hint">Moses Orshio Adasu University</div>
     </div>
   </aside>
 
   <!-- Main chat area -->
-  <main class="ai-main" id="aiMain">
+  <main class="main" id="aiMain">
 
     <!-- Topbar -->
-    <header class="ai-topbar">
-      <div class="ai-topbar-left">
-        <div class="ai-brand">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
           <img src="static/logo.png" alt="MOAUM" />
         </div>
-        <span class="ai-topbar-title">MOAUM AI Assited Navigator</span>
+        <span class="topbar-title">MOAUM AI Assited Navigator</span>
       </div>
-      <div class="ai-topbar-right">
+      <div class="topbar-right">
         <div class="weather-widget" id="weatherWidget">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="5" stroke="currentColor" stroke-width="2"/><path d="M12 2v2M12 20v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M2 12h2M20 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <span id="weatherTemp">—</span>
@@ -65,41 +79,42 @@
     </header>
 
     <!-- Chat -->
-    <div class="ai-chat-wrap" id="aiChatWrap">
+    <div class="chat-wrap" id="aiChatWrap">
 
       <!-- Empty state / greeting -->
-      <div class="ai-greeting" id="aiGreeting">
-        <h1 class="ai-greeting-title">How can I help you Today?</h1>
-        <p class="ai-greeting-sub">You can ask about buildings, offices, directions, or just anything related to navigating the MOAUM campus.<br>Tap the chips below to get started</p>
+      <div class="greeting" id="aiGreeting">
+        <h1 class="greeting-title">How can I help you Today?</h1>
         <div class="suggestion-chips" id="suggestionChips">
           <button class="chip" onclick="setQuery('Where is the Maths Dept.?')">Where's the Maths Dept.?</button>
           <button class="chip" onclick="setQuery('How do I get to the library?')">How do I get to the library?</button>
         </div>
+
       </div>
 
       <!-- Messages -->
-      <div class="ai-messages" id="chatMessages"></div>
+      <div class="messages" id="chatMessages"></div>
 
     </div>
 
     <!-- Input -->
-    <div class="ai-input-area" id="inputArea">
-      <div class="ai-input-box" id="aiInputBox">
-        <button class="ai-input-action" id="input-btn" title="Upload timetable">
+    <div class="input-area" id="inputArea">
+      <div class="uploaded-file-card" id="fileCard" style="display: none;"></div>
+      <div class="input-box" id="aiInputBox">
+        <button class="input-action" id="input-btn" title="Upload timetable">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M14 2v6h6M12 11v6M9 14l3-3 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <input type="text" id="chatInput" class="ai-input" placeholder="Ask me!" autocomplete="off" />
-        <button class="ai-send-btn" id="sendBtn">
+        <input type="text" id="chatInput" class="input" placeholder="Ask me!" autocomplete="off" />
+        <button class="send-btn" id="sendBtn">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-up-icon lucide-arrow-up"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
         </button>
       </div>
-      <p class="ai-input-hint">MOAUM Navigator can make mistakes. Verify important locations on the map. powered by Gemini</p>
+      <p class="input-hint">MOAUM Navigator can make mistakes. Verify important locations on the map. powered by Gemini</p>
     </div>
 
   </main>
 
   <script>
-
+    // Sidebar toggle swipe and Tap
     // Source - https://stackoverflow.com/a/23230280
     // Posted by givanse, modified by community. See post 'Timeline' for change history
     // Retrieved 2026-06-18, License - CC BY-SA 4.0
@@ -147,13 +162,11 @@
       yDown = null;                                             
     };
 
-    // Sidebar toggle
+    //Tap
     const sidebar = document.getElementById('Sidebar');
-    const mainEl = document.getElementById('aiMain');
-    const button = document.getElementById('SidebarToggle')
+    const button = document.getElementById('SidebarToggle');
     function toggleSidebar() {
       sidebar.classList.toggle('collapsed');
-      mainEl.classList.toggle('sidebar-collapsed');
       button.classList.toggle('collapsed');
     }
     document.getElementById('SidebarToggle').onclick = toggleSidebar;
