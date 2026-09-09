@@ -17,7 +17,7 @@ ADMIN_PASSWORD="moaum-admin"
 BOOKING_PASSWORD = "moaum-booking"
 app = Flask(__name__)
 app.config['DATABASE'] = os.path.join(os.path.dirname(__file__), 'instance', 'campus.db')
-app.config['SECRET_KEY'] = 'moaum-smartcampus-2025'
+app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
 load_dotenv()
 
 
