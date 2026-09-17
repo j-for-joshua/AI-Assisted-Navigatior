@@ -19,6 +19,7 @@ app = Flask(__name__)
 app.config['DATABASE'] = os.path.join(os.path.dirname(__file__), 'instance', 'campus.db')
 app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
 load_dotenv()
+_gemini_client = genai.Client()
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +232,7 @@ If a field is not visible use null
 TIMETABLE TEXT:
 {text[:8000]}
 """
-        gemini_client = genai.Client()
+        gemini_client = _gemini_client
         response = gemini_client.models.generate_content(
             model="gemini-3.5-flash",
             contents=prompt,
@@ -526,7 +527,7 @@ multiple courses for different levels, extract each as a separate entry.
         contents.append(types.Content(role="user", parts=[types.Part(text=query)]))
 
         try:
-            gemini_client = genai.Client()
+            gemini_client = _gemini_client
             response = gemini_client.models.generate_content(
                 model="gemini-3.5-flash",
                 config=types.GenerateContentConfig(

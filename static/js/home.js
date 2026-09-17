@@ -268,6 +268,8 @@ async function planMyDay() {
       });
     }
 
+    scheduleClassNotifications(data.stops);
+
     const actions = [
       {
         label: 'View on Map',
@@ -287,6 +289,37 @@ async function planMyDay() {
     removeTyping();
     addMessage('bot', 'Could not build your day plan. Try again.');
   }
+}
+
+let scheduledNotificationTimers = [];
+
+function scheduleClassNotifications(stops) {
+  scheduledNotificationTimers.forEach(id => clearTimeout(id));
+  scheduledNotificationTimers = [];
+
+  if (!('Notification' in window)) return;
+  if (Notification.permission !== 'granted') {
+    Notification.requestPermission();
+    return;
+  }
+
+  const now = new Date();
+  stops.forEach(stop => {
+    if (!stop.start_time) return;
+    const [h, m] = stop.start_time.split(':').map(Number);
+    const classTime = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m);
+    const notifyTime = new Date(classTime.getTime() - 5 * 60 * 1000);
+    const msUntilNotify = notifyTime - now;
+
+    if (msUntilNotify > 0) {
+      const timerId = setTimeout(() => {
+        new Notification('Class starting soon', {
+          body: `${stop.course_code} at ${stop.venue || 'venue TBD'} starts in 5 minutes.`
+        });
+      }, msUntilNotify);
+      scheduledNotificationTimers.push(timerId);
+    }
+  });
 }
 
 chatInput.addEventListener('keydown', e => {

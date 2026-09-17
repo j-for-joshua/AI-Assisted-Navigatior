@@ -44,6 +44,7 @@ function initMap() {
     zoom:              DEFAULT_ZOOM,
     mapTypeId:         'satellite',
     mapId:             'cba0f345bbc76ac2a52f94c3',
+    gestureHandling: 'greedy',
     disableDefaultUI:  false,
     zoomControl:       true,
     mapTypeControl:    false,
@@ -118,10 +119,21 @@ function getUserLocation() {
       findNearestNode(lat, lng);
     },
     error => {
-      console.error('Geolocation error:', error);
-      alert('Could not get your location. Please allow location access.');
+      console.error('Geolocation error:', error.code, error.message);
+      const messages = {
+        1: 'Location permission denied. Enable it in your browser settings.',
+        2: 'Position unavailable — try moving near a window or outdoors.',
+        3: 'Location timed out. Retrying with lower accuracy...'
+      };
+      alert(messages[error.code] || 'Could not get your location.');
+      if (error.code === 3) {
+        // retry once with relaxed accuracy instead of giving up
+        navigator.geolocation.getCurrentPosition(onSuccess, onFinalError, {
+          enableHighAccuracy: false, timeout: 10000, maximumAge: 30000
+        });
+      }
     },
-    { enableHighAccuracy: true, timeout: 8000 }
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
   );
 }
 
@@ -206,7 +218,7 @@ function drawRoute(fromLat, fromLng, toBuilding) {
     geodesic: true,
         strokeColor: '#0d2cddd3',
         strokeOpacity: 0.8,
-        strokeweight: 9,
+        strokeweight: 14,
     map,
   });
 
@@ -214,6 +226,56 @@ function drawRoute(fromLat, fromLng, toBuilding) {
   bounds.extend({ lat: fromLat,             lng: fromLng              });
   bounds.extend({ lat: toBuilding.latitude, lng: toBuilding.longitude });
   map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+
+  startProgressiveTracking()
+}
+
+let walkedPolyline = null;
+let progressWatchId = null;
+
+function startProgressiveTracking() {
+  if (!routePolyline) return;
+  if (progressWatchId !== null) navigator.geolocation.clearWatch(progressWatchId);
+
+  const fullPath = routePolyline.getPath().getArray().map(p => ({ lat: p.lat(), lng: p.lng() }));
+
+  if (walkedPolyline) walkedPolyline.setMap(null);
+  walkedPolyline = new google.maps.Polyline({
+    path: [],
+    geodesic: true,
+    strokeColor: '#9899a8',
+    strokeOpacity: 0.9,
+    strokeWeight: 8,
+    map,
+  });
+
+  progressWatchId = navigator.geolocation.watchPosition(
+    position => updateWalkedSegment(fullPath, position.coords.latitude, position.coords.longitude),
+    error => console.error('Progress tracking error:', error.code, error.message),
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+  );
+}
+
+function updateWalkedSegment(fullPath, userLat, userLng) {
+  // Find the closest point on the path to the user's current position
+  let closestIndex = 0;
+  let closestDist = Infinity;
+  fullPath.forEach((point, i) => {
+    const d = calcDistance(userLat, userLng, point.lat, point.lng);
+    if (d < closestDist) { closestDist = d; closestIndex = i; }
+  });
+
+  const walked = fullPath.slice(0, closestIndex + 1);
+  walked.push({ lat: userLat, lng: userLng });
+  walkedPolyline.setPath(walked);
+}
+
+function stopProgressiveTracking() {
+  if (progressWatchId !== null) {
+    navigator.geolocation.clearWatch(progressWatchId);
+    progressWatchId = null;
+  }
+  if (walkedPolyline) { walkedPolyline.setMap(null); walkedPolyline = null; }
 }
 
 async function drawMultiStopRoute(stopIds) {
@@ -238,7 +300,7 @@ async function drawMultiStopRoute(stopIds) {
       const path = seg.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
       const poly = new google.maps.Polyline({
         path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
-        strokeWeight: 4, map,
+        strokeWeight: 8, map,
       });
       multiRoutePolylines.push(poly);
       path.forEach(p => bounds.extend(p));
@@ -246,6 +308,7 @@ async function drawMultiStopRoute(stopIds) {
 
     map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
     updateStepCounter(data.total_distance_meters);
+    startProgressiveTracking()
   } catch (err) {
     console.error('Failed to draw multi-stop route:', err);
   }
@@ -520,7 +583,6 @@ function showDropdown(query) {
 
   searchDropdown.innerHTML = matches.map(b => `
     <div class="search-dropdown-item" data-id="${b.id}">
-      <div class="sd-icon">${GLYPH_ICONS[b.category] || '🏢'}</div>
       <div>
         <div class="sd-name">${highlightMatch(b.name, query)}</div>
         <div class="sd-meta">${b.category}${b.floor_count > 1 ? ' · ' + b.floor_count + ' floors' : ''}${b.short_name ? ' · ' + b.short_name : ''}</div>
@@ -647,7 +709,10 @@ document.getElementById('useModalBtn').addEventListener('click', () => {
   document.getElementById('dirToInput').focus();
   document.getElementById('navSearchWrap').classList.toggle('hidden');
 });
-
+document.getElementById('mapWrap').addEventListener('click', () => {
+  sidebar.classList.add('collapsed');
+  document.getElementById('navSearchWrap').classList.add('hidden');
+})
 
 document.getElementById('modalBtn').addEventListener('click', async () => {
   const toId = document.getElementById('dirToId').value;
@@ -693,7 +758,7 @@ document.getElementById('modalBtn').addEventListener('click', async () => {
       const path = data.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
       routePolyline = new google.maps.Polyline({
         path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
-        strokeWeight: 4, map,
+        strokeWeight: 6.5, map,
       });
       const bounds = new google.maps.LatLngBounds();
       path.forEach(p => bounds.extend(p));

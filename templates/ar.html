@@ -30,6 +30,7 @@
   <script>
     const BUILDING_ID = new URLSearchParams(window.location.search).get('id');
   </script>
+  <button id="arStart" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999;padding:14px 24px;font-size:16px;">Start AR</button>
   <script src="{{ url_for('static', filename='js/ar.js') }}" defer></script>
 </body>
 </html>

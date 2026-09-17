@@ -61,4 +61,19 @@ function calcDistance(lat1, lng1, lat2, lng2) {
 
 document.getElementById('arBack').addEventListener('click', () => window.history.back());
 
-loadTargetBuilding();
+document.getElementById('arStart').addEventListener('click', async () => {
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try {
+      const perm = await DeviceOrientationEvent.requestPermission();
+      if (perm !== 'granted') {
+        arTargetName.textContent = 'Compass access denied — AR needs it to work.';
+        return;
+      }
+    } catch (err) {
+      console.error('Orientation permission error:', err);
+    }
+  }
+  document.getElementById('arStart').remove();
+  loadTargetBuilding();
+});

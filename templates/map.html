@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>MOAUM Campus Map</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&family=Fraunces:ital,opsz,wght@0,9..144,600;1,9..144,400&display=swap" rel="stylesheet" />
@@ -59,9 +59,9 @@
   
   
   <!-- Map -->
-  <div class="map-wrap">
+  <div class="map-wrap" id="mapWrap">
     <div class="searchbar">
-      <input type="text" id="sidebarSearch" class="search-input" placeholder="Search buildings…" />
+      <input type="text" id="sidebarSearch" class="search-input" placeholder="Search for a Building"/>
       <div class="search-dropdown" id="searchDropdown"></div>
     </div>
     <div id="map"></div>
@@ -90,20 +90,13 @@
       <div class="dtab-content" id="dtabOffices" hidden></div>
       <div class="dtab-content" id="dtabInfo" hidden></div>
 
-      <!-- In detail-footer, make it the main action -->
-      <button class="btn-primary" id="detailDirBtn">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-        <path d="M3 12h18M13 5l7 7-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-      </svg>
-      Get Directions Here
-      </button>
-      <button class="ar-btn" id="detailArBtn">
+      <div class="detail-actions">
+        <button class="btn-primary" id="detailDirBtn">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-          <path d="M12 3l9 5-9 5-9-5 9-5z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
-          <path d="M3 8v8l9 5 9-5V8" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
-        </svg>
-        View in AR
-      </button>
+          <path d="M3 12h18M13 5l7 7-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>Get Directions Here</button>
+        <button class="ar-btn" id="detailArBtn">View in AR</button>
+      </div>
       <button class="btn-secondary" id="detailShareBtn">Copy Coordinates</button>
     </div>
   </div> 
