@@ -532,7 +532,8 @@ multiple courses for different levels, extract each as a separate entry.
                 model="gemini-3.5-flash",
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
-                    tools=[tools]
+                    tools=[tools],
+                    thinking_config=types.ThinkingConfig(thinking_level="low")
                 ),
                 contents=contents,
             )
@@ -560,7 +561,8 @@ multiple courses for different levels, extract each as a separate entry.
                     model="gemini-3.5-flash",
                     config=types.GenerateContentConfig(
                         system_instruction=system_prompt,
-                        tools=[tools]
+                        tools=[tools],
+                        thinking_config=types.ThinkingConfig(thinking_level="low")
                     ),
                     contents=contents,
                 )

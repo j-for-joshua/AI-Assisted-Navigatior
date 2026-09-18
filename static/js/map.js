@@ -509,6 +509,7 @@ detailDirBtn.addEventListener('click', () => {
   // Show the directions drawer
   document.getElementById('navSearchWrap').classList.remove('hidden');
   // Pre-fill destination
+  detailPanel.hidden = true;
   populateDropdowns().then(() => {
     setupModalSearch('dirFromInput', 'dirFromId', 'dirFromDropdown');
     setupModalSearch('dirToInput', 'dirToId', 'dirToDropdown');
@@ -534,11 +535,11 @@ document.getElementById('useLocationBtn').addEventListener('click', () => {
 
   if (usingMyLocation) {
     fromWrap.style.display = 'none';
-    btn.textContent = 'Search To & From';
+    btn.textContent = 'tap here to search building to building';
     btn.classList.add('active');
   } else {
     fromWrap.style.display = 'block';
-    btn.textContent = 'Use My Location';
+    btn.textContent = 'Tap here to Use Location';
     btn.classList.remove('active');
     document.getElementById('dirFromInput').focus();
   }
