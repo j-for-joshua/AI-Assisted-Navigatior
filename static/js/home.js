@@ -164,7 +164,7 @@ async function sendQuery(query) {
     chatHistory.push({ role: 'model', text: data.response });
     if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
     
-    currentBuilding = data.building;
+    currentBuilding = data.matched_building;
     const actions = [];
     if (data.redirect && data.map_url) {
       actions.push({

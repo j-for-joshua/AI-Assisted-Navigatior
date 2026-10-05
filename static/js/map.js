@@ -145,8 +145,8 @@ function addMarker(building, highlighted = false) {
 
   const pin = document.createElement('div');
   pin.style.cssText = `
-    width: ${highlighted ? 44 : 36}px;
-    height: ${highlighted ? 44 : 36}px;
+    width: ${highlighted ? 66 : 56}px;
+    height: ${highlighted ? 66 : 56}px;
     background: none;
     display: flex;
     align-items: center;
@@ -158,8 +158,8 @@ function addMarker(building, highlighted = false) {
 
   const img = document.createElement('img');
   img.src = iconSrc;
-  img.style.width = highlighted ? '3.75rem' : '3rem';
-  img.style.height = highlighted ? '3.75rem' : '3rem';
+  img.style.width = highlighted ? '4.75rem' : '4rem';
+  img.style.height = highlighted ? '4.75rem' : '4rem';
   pin.appendChild(img);
 
   const marker = new google.maps.marker.AdvancedMarkerElement({

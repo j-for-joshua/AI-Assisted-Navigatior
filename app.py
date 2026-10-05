@@ -10,16 +10,61 @@ import os
 import json
 import math
 import PyPDF2
+import re
+import secrets
+import time
 from datetime import datetime
 import uuid
 
-ADMIN_PASSWORD="moaum-admin"
-BOOKING_PASSWORD = "moaum-booking"
+load_dotenv()
+
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+BOOKING_PASSWORD = os.getenv("BOOKING_PASSWORD")
 app = Flask(__name__)
 app.config['DATABASE'] = os.path.join(os.path.dirname(__file__), 'instance', 'campus.db')
 app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
-load_dotenv()
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 _gemini_client = genai.Client()
+
+_rate_limits = {}
+_RATE_LIMIT_WINDOW = 60
+_RATE_LIMITS = {
+    "auth": (5, _RATE_LIMIT_WINDOW),
+    "chat": (30, _RATE_LIMIT_WINDOW),
+    "upload": (10, _RATE_LIMIT_WINDOW),
+}
+
+
+def check_rate_limit(bucket):
+    limit, window = _RATE_LIMITS[bucket]
+    now = time.monotonic()
+    client_key = request.remote_addr or "unknown"
+    entries = [stamp for stamp in _rate_limits.get((bucket, client_key), []) if now - stamp < window]
+    if len(entries) >= limit:
+        _rate_limits[(bucket, client_key)] = entries
+        return False
+    entries.append(now)
+    _rate_limits[(bucket, client_key)] = entries
+    return True
+
+
+def browser_request_is_same_origin():
+    """Reject cross-site browser mutations while allowing non-browser API clients."""
+    origin = request.headers.get("Origin")
+    referer = request.headers.get("Referer")
+    if not origin and not referer:
+        return True
+    expected = request.host_url.rstrip("/")
+    return (origin and origin.rstrip("/") == expected) or (referer and referer.startswith(expected + "/"))
+
+
+@app.before_request
+def protect_mutating_requests():
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    if not browser_request_is_same_origin():
+        return jsonify({"error": "Cross-site request rejected"}), 403
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -57,6 +102,7 @@ def booking_required(f):
 def get_db():
     conn = sqlite3.connect(app.config['DATABASE'])
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -240,8 +286,13 @@ TIMETABLE TEXT:
         if response and response.text:
             raw = response.text.strip()
             if raw.startswith("```"):
-                raw = raw.split("```")[1].replace("json", "").strip()
-            return json.loads(raw)
+                raw = raw.split("```", 2)[1].strip()
+                if raw.lower().startswith("json"):
+                    raw = raw[4:].strip()
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("courses"), list):
+                return None
+            return parsed
         return None
     except Exception as e:
         print(f"Parse error: {e}")
@@ -326,6 +377,8 @@ def calculate_energy_between_classes(db, session_id):
 
 @app.route("/api/timetable/upload", methods=["POST"])
 def upload_timetable():
+    if not check_rate_limit("upload"):
+        return jsonify({"success": False, "error": "Too many uploads. Please try again later."}), 429
     session_id = get_session_id()
     db = get_db()
 
@@ -453,6 +506,8 @@ def get_user_timetable():
 # ---------------------------------------------------------------------------
 @app.route("/api/chat", methods=["POST"])
 def chat():
+    if not check_rate_limit("chat"):
+        return jsonify({"error": "Too many requests. Please try again later."}), 429
     find_nearby_declaration = types.FunctionDeclaration(
         name="find_nearby_spaces",
         description="Find campus buildings or spaces near a given location, within a radius",
@@ -733,8 +788,10 @@ def admin_login():
         return redirect(url_for('admin'))
     error = None
     if request.method == "POST":
+        if not check_rate_limit("auth"):
+            return render_template("admin_login.html", error="Too many login attempts. Please try again later."), 429
         password = request.form.get("password", "")
-        if password == ADMIN_PASSWORD:
+        if ADMIN_PASSWORD and secrets.compare_digest(password, ADMIN_PASSWORD):
             session['admin_authenticated'] = True
             return redirect(url_for('admin'))
         error = "Incorrect password. Please try again."
@@ -989,8 +1046,6 @@ def plan_my_day():
         distinct_buildings = len(set(stop_ids))
 
         if len(stop_ids) < 2:
-            db.close()
-
             if not resolved_classes:
                 message = "Couldn't match any of today's venues to a known location. An admin may need to add them."
             elif distinct_buildings <= 1 and len(resolved_classes) == 1:
@@ -1002,6 +1057,7 @@ def plan_my_day():
             else:
                 message = "Not enough distinct locations today to build a route."
 
+            db.close()
             return jsonify({
                 "day": day, "stops": resolved_classes, "skipped": skipped, "route": None,
                 "nearby_per_stop": [], "breaks": [],
@@ -1074,7 +1130,7 @@ def spaces_nearby_route():
     lng  = request.args.get("lng", type=float)
     type_filter = request.args.get("type", "")  # lecture_hall, lab, library etc
     
-    if not lat or not lng:
+    if lat is None or lng is None:
         return jsonify({"error": "lat and lng required"}), 400
     
     db = get_db()
@@ -1353,7 +1409,9 @@ def schedule():
 @app.route("/api/booking/auth", methods=["POST"])
 def booking_auth():
     data = request.get_json() or {}
-    if data.get("password", "") == BOOKING_PASSWORD:
+    if not check_rate_limit("auth"):
+        return jsonify({"success": False, "error": "Too many login attempts. Please try again later."}), 429
+    if BOOKING_PASSWORD and secrets.compare_digest(data.get("password", ""), BOOKING_PASSWORD):
         session['booking_authenticated'] = True
         return jsonify({"success": True})
     return jsonify({"success": False, "error": "Incorrect password"}), 401
@@ -1365,7 +1423,7 @@ def booking_status():
 @app.route("/api/bookings", methods=["POST"])
 @booking_required
 def add_bookings():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
 
     # Core fields that are always required
     required = ["date", "start_time", "end_time", "purpose", "booked_by", "contact"]
@@ -1384,7 +1442,27 @@ def add_bookings():
     end_time = data.get("end_time")
 
     try:
+        booking_date = datetime.strptime(date, "%Y-%m-%d").date()
+        start = datetime.strptime(start_time, "%H:%M")
+        end = datetime.strptime(end_time, "%H:%M")
+        if end <= start:
+            return jsonify({"error": "End time must be later than start time."}), 400
+        if booking_date < datetime.now().date():
+            return jsonify({"error": "Bookings cannot be made for a past date."}), 400
+        if len(str(data.get("purpose", ""))) > 200 or len(str(data.get("booked_by", ""))) > 120 or len(str(data.get("contact", ""))) > 80:
+            return jsonify({"error": "One or more booking fields are too long."}), 400
+        if not re.fullmatch(r"[+0-9 ()-]{7,30}", str(data.get("contact", ""))):
+            return jsonify({"error": "Enter a valid contact number."}), 400
+
         db = get_db()
+
+        if building_id:
+            valid_target = db.execute("SELECT 1 FROM buildings WHERE id=?", (building_id,)).fetchone()
+        else:
+            valid_target = db.execute("SELECT 1 FROM spaces WHERE id=?", (space_id,)).fetchone()
+        if not valid_target:
+            db.close()
+            return jsonify({"error": "The selected building or space does not exist."}), 400
 
         # ---- Conflict check ----
         # Two bookings overlap if: existing.start < new.end AND existing.end > new.start
@@ -1467,7 +1545,6 @@ def delete_booking(bid):
 
 # Get all nodes — used to render them on the admin map
 @app.route("/api/path/nodes", methods=["GET"])
-@admin_required
 def get_path_nodes():
     db = get_db()
     nodes = [dict(n) for n in db.execute("""
@@ -1735,4 +1812,5 @@ def ar_view():
 
 if __name__ == "__main__":
     init_db()
-    app.run(debug=True, port=5000, host="0.0.0.0")
+    debug_mode = os.getenv("FLASK_DEBUG", "0").lower() in {"1", "true", "yes"}
+    app.run(debug=debug_mode, port=int(os.getenv("PORT", "5000")), host=os.getenv("HOST", "127.0.0.1"))
