@@ -24,18 +24,6 @@ let initialized = false;
 window.initMap = async function() {
   const BSU = {lat:7.726636, lng:8.558};
 
-  // Mini overview map
-  const miniEl = document.getElementById('miniMap');
-  if (miniEl) {
-    miniMap = new google.maps.Map(miniEl, {
-      center: BSU, zoom: 15,
-      mapTypeId: 'roadmap',
-      disableDefaultUI: true, zoomControl: true,
-      mapId: 'cba0f345bbc76ac2a52f94c3',
-    });
-    
-  }
-
   // Picker map (add building)
   const pickerEl = document.getElementById('pickerMap');
   if (pickerEl) {

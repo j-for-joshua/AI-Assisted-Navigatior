@@ -16,7 +16,7 @@ const CAT_COLORS = {
   department:     '#f59e0b',
 };
 
-const DEFAULT_CENTER = { lat: 7.725761815600766, lng: 8.554482483240966 };
+const DEFAULT_CENTER = { lat: 7.726715, lng: 8.560399};
 const DEFAULT_ZOOM   = 17;
 const sidebarSearch = document.getElementById('sidebarSearch');
 const urlParams  = new URLSearchParams(window.location.search);
@@ -140,13 +140,13 @@ function getUserLocation() {
 
 // ── Markers ───────────────────────────────────────────────
 function addMarker(building, highlighted = false) {
-  const color = highlighted ? '#16a34a' : (CAT_COLORS[building.category] || '#9899a8');
+  const color = highlighted ? '#ffffff00' : (CAT_COLORS[building.category] || '#9899a8');
   const iconSrc = GLYPH_ICONS[building.category] || 'static/icons/glyph-facility.svg';
 
   const pin = document.createElement('div');
   pin.style.cssText = `
-    width: ${highlighted ? 66 : 56}px;
-    height: ${highlighted ? 66 : 56}px;
+    width: ${highlighted ? 44 : 36}px;
+    height: ${highlighted ? 44 : 36}px;
     background: none;
     display: flex;
     align-items: center;
@@ -158,8 +158,8 @@ function addMarker(building, highlighted = false) {
 
   const img = document.createElement('img');
   img.src = iconSrc;
-  img.style.width = highlighted ? '4.75rem' : '4rem';
-  img.style.height = highlighted ? '4.75rem' : '4rem';
+  img.style.width = highlighted ? '2.75rem' : '2rem';
+  img.style.height = highlighted ? '2.75rem' : '2rem';
   pin.appendChild(img);
 
   const marker = new google.maps.marker.AdvancedMarkerElement({

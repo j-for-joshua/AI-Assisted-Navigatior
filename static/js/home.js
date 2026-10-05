@@ -9,6 +9,57 @@ let currentBuilding = null;
 let selectedFile = null;
 let chatHistory = [];
 
+// NEW: the visible conversation, persisted to sessionStorage so it survives
+// navigating to another page (map/schedule/ar) and back. sessionStorage is
+// scoped to this one tab and clears only when the tab closes -- exactly
+// "still in the same session", unlike chatHistory (a plain JS array) which
+// used to vanish the instant the page unloaded, which is why going back to
+// the homepage after clicking "View on Map" always showed an empty chat.
+const CHAT_STATE_KEY = 'moaum_chat_state';
+let chatLog = []; // [{role, html, actions}] -- actions are plain data, never closures
+
+function saveChatState() {
+  try {
+    // Keep more visual history than the 12-turn AI context cap below, but
+    // still bounded so a very long session can't grow sessionStorage forever.
+    const trimmedLog = chatLog.slice(-60);
+    sessionStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ chatLog: trimmedLog, chatHistory }));
+  } catch (e) {
+    console.error('Could not save chat state:', e); // e.g. storage disabled/full -- chat still works, just won't persist
+  }
+}
+
+// NEW: every action button used to be built as a live onClick closure
+// (`onClick: () => window.location.href = ...`), which can't be saved to
+// sessionStorage or rebuilt after a reload -- functions aren't serializable.
+// Buttons are now described as plain data ({type, ...params}) and this one
+// dispatcher performs the actual behavior, whether the message was just
+// created or restored from a previous page.
+async function runAction(action) {
+  switch (action.type) {
+    case 'navigate':
+      window.location.href = action.url;
+      break;
+    case 'directions': {
+      // Always use FRESH location at click time rather than whatever was
+      // captured when the message first appeared -- more accurate anyway,
+      // and the only option once that original closure can't be restored.
+      let coords = null;
+      try { coords = await getUserLocation(); } catch (e) { coords = null; }
+      const url = new URL(action.url, window.location.origin);
+      if (coords) {
+        url.searchParams.set('fromlat', coords.lat);
+        url.searchParams.set('fromlng', coords.lng);
+      }
+      window.location.href = url.pathname + url.search;
+      break;
+    }
+    case 'planMyDay':
+      planMyDay(action.day ?? null, { notify: action.notify !== false });
+      break;
+  }
+}
+
 // Load stats
 async function loadStats() {
   try {
@@ -50,7 +101,14 @@ function animateCount(id, target) {
 }
 
 // Messages
-function addMessage(role, html, actions = []) {
+// CHANGED: `actions` is now [{label, type, ...params}] (plain, serializable
+// data) instead of [{label, onClick}] (a live closure). Buttons are wired up
+// here via runAction() so the exact same code path renders a fresh message
+// and a message being restored from sessionStorage on page load.
+// `record` (default true) controls whether this call gets added to chatLog +
+// persisted -- false is used only when REPLAYING saved messages on load, so
+// restoring the chat doesn't re-append duplicate copies of itself.
+function addMessage(role, html, actions = [], record = true) {
   const greeting = document.getElementById('aiGreeting');
   const input = document.getElementById('inputArea')
   if (greeting) {
@@ -69,11 +127,14 @@ function addMessage(role, html, actions = []) {
   if (actions.length) {
     const act = document.createElement('div');
     act.className = 'msg-actions';
-    actions.forEach(({ label, onClick }) => {
+    actions.forEach((action) => {
       const btn = document.createElement('button');
       btn.className = 'msg-action-btn';
-      btn.textContent = label;
-      btn.addEventListener('click', onClick);
+      btn.textContent = action.label;
+      btn.addEventListener('click', (e) => {
+        e.currentTarget.disabled = true; // CHANGED: was only done for some buttons individually; now universal
+        runAction(action);
+      });
       act.appendChild(btn);
     });
     bubble.appendChild(act);
@@ -82,23 +143,127 @@ function addMessage(role, html, actions = []) {
   wrap.appendChild(bubble);
   chatMessages.appendChild(wrap);
   chatMessages.scrollTop = chatMessages.scrollHeight;
+
+  if (record) {
+    chatLog.push({ role, html, actions });
+    saveChatState();
+  }
+
   return wrap;
 }
 
-function addTyping() {
+// NEW: runs once when the page loads. Restores the conversation saved by
+// saveChatState() -- this is the actual fix for chats disappearing when you
+// navigate to another page (map/schedule/ar) and come back. `record = false`
+// on every replayed call is essential: without it, each restored message
+// would immediately re-push itself onto chatLog, duplicating the whole
+// conversation every time the page loads.
+let hasRestoredChatState = false; // NEW: guards against double-rendering if this is ever called more than once on one page load
+
+function restoreChatState() {
+  if (hasRestoredChatState) return;
+  hasRestoredChatState = true;
+
+  let saved = null;
+  try {
+    const raw = sessionStorage.getItem(CHAT_STATE_KEY);
+    if (raw) saved = JSON.parse(raw);
+  } catch (e) {
+    console.error('Could not restore chat state:', e);
+  }
+  if (!saved) return;
+
+  chatHistory = Array.isArray(saved.chatHistory) ? saved.chatHistory : [];
+  (saved.chatLog || []).forEach(m => addMessage(m.role, m.html, m.actions || [], false));
+  chatLog = saved.chatLog || []; // restore the backing array itself, not just the DOM
+}
+restoreChatState();
+
+// ---------------------------------------------------------------------------
+// Typing indicator with rotating status messages
+// ---------------------------------------------------------------------------
+let typingTimer = null;
+
+// Pick status messages that fit what the user asked, so the wait feels purposeful.
+function getTypingSteps(query = '') {
+  const q = query.toLowerCase();
+  const steps = ['Thinking'];
+
+  if (/(office|department|hod|dean|contact|lecturer)/.test(q)) {
+    steps.push('Checking the database', 'Looking up the office');
+  } else if (/(near|close|around|nearby)/.test(q)) {
+    steps.push('Checking where you are', 'Looking for places nearby');
+  } else if (/(where|find|locate|direction|how do i get|go to|building|hall|theatre|lab|library)/.test(q)) {
+    steps.push('Checking the database', 'Looking for the building');
+  } else {
+    steps.push('Checking the database', 'Looking for the best answer');
+  }
+
+  steps.push('Putting it together');
+  return steps;
+}
+
+function addTyping(query = '', customSteps = null) {
+  removeTyping(); // never stack two indicators
+
+  const steps = customSteps || getTypingSteps(query);
+
   const wrap = document.createElement('div');
   wrap.className = 'msg bot';
   wrap.id = 'typingIndicator';
+
+  const row = document.createElement('div');
+  row.className = 'typing-row';
+
   const dots = document.createElement('div');
   dots.className = 'typing-dots';
   dots.innerHTML = '<span></span><span></span><span></span>';
-  wrap.appendChild(dots);
+
+  const label = document.createElement('span');
+  label.className = 'typing-label';
+  label.setAttribute('aria-live', 'polite');
+  label.textContent = steps[0] + '…';
+
+  row.appendChild(dots);
+  row.appendChild(label);
+  wrap.appendChild(row);
   chatMessages.appendChild(wrap);
   chatMessages.scrollTop = chatMessages.scrollHeight;
+
+  const startedAt = Date.now();
+  let i = 0;
+
+  const setLabel = (text) => {
+    label.classList.add('fade');
+    setTimeout(() => {
+      label.textContent = text + '…';
+      label.classList.remove('fade');
+    }, 350);
+  };
+
+  typingTimer = setInterval(() => {
+    const elapsed = Date.now() - startedAt;
+
+    // The server switches to a backup AI after ~7s, so tell the user we're still on it.
+    if (elapsed > 10000) {
+      setLabel('Still working, trying another route');
+      return;
+    }
+
+    if (i < steps.length - 1) {
+      i += 1;
+      setLabel(steps[i]);
+    }
+  }, 1800);
+
   return wrap;
 }
 
 function removeTyping() {
+  if (typingTimer) {
+    clearInterval(typingTimer);
+    typingTimer = null;
+  }
   const t = document.getElementById('typingIndicator');
   if (t) t.remove();
 }
@@ -131,7 +296,7 @@ async function sendQuery(query) {
   chatInput.value = '';
   sendBtn.disabled = true;
   addMessage('user', parseMarkdown(query));
-  addTyping();
+  addTyping(query);
   let coords = null;
 
   try {
@@ -167,10 +332,28 @@ async function sendQuery(query) {
     currentBuilding = data.matched_building;
     const actions = [];
     if (data.redirect && data.map_url) {
-      actions.push({
-        label: 'View on Map',
-        onClick: () => window.location.href = data.map_url
-      });
+      // CHANGED: actions are now {label, type, ...params} -- plain data, not
+      // closures -- so a restored message after a page reload can rebuild
+      // working buttons via runAction() instead of losing its behavior.
+      // "Get Directions" — carries the user's live coords so the map page
+      // auto-draws the walking route the moment it loads (needs geolocation).
+      if (coords) {
+        actions.push({ label: 'Get Directions', type: 'directions', url: data.map_url });
+      }
+      // "View on Map" — just highlights the building, no route (works even
+      // without location permission).
+      actions.push({ label: 'View on Map', type: 'navigate', url: data.map_url });
+    }
+
+    // NEW: when the reply is a day plan built from a schedule the person TYPED
+    // (instead of uploading a file), show the same "Plan My Day" button the
+    // upload flow shows. data.plan_day is the day index (0=Mon..5=Sat) the
+    // server planned, or null when there's nothing to route.
+    if (data.plan_day !== undefined && data.plan_day !== null) {
+      // notify:false -> no "class starting soon" reminders for typed
+      // schedules. Those reminders use each class's start time with TODAY'S
+      // date, and typed schedules often have assumed times or a different day.
+      actions.push({ label: 'Plan My Day', type: 'planMyDay', day: data.plan_day, notify: false });
     }
 
     addMessage('bot', parseMarkdown(data.response), actions);
@@ -189,16 +372,27 @@ sendBtn.addEventListener('click', async () => {
   const query = chatInput.value.trim();
 
   if (selectedFile) {
-    // Handle file upload
+    // CHANGED: this whole branch used to leave the attached-file card stuck
+    // on screen with no feedback while the upload/parse ran (which can take
+    // a few seconds through Gemini -> Groq), and then either mis-relocated
+    // it into the chat log via appendChild (a MOVE, not a copy) or permanently
+    // deleted the #fileCard placeholder via .remove() -- breaking every
+    // attachment after the first. Fixed below: the card is hidden the
+    // MOMENT send is clicked (instant feedback instead of appearing frozen),
+    // it's cleared with clearFileCard() (hide + reset, never destroyed), and
+    // the existing typing indicator is reused so the wait matches normal chat.
+    const fileToSend = selectedFile;
+    clearFileCard();
     sendBtn.disabled = true;
+    addTyping('', ['Reading your timetable', 'Matching venues to the map', 'Saving your schedule']);
 
     try {
       const formData = new FormData();
 
-      if (selectedFile.type.includes('pdf')) {
-        formData.append('pdf', selectedFile);
+      if (fileToSend.type.includes('pdf')) {
+        formData.append('pdf', fileToSend);
       } else {
-        const text = await selectedFile.text();
+        const text = await fileToSend.text();
         formData.append('text', text);
       }
 
@@ -208,24 +402,19 @@ sendBtn.addEventListener('click', async () => {
       });
 
       const data = await response.json();
-      selectedFile = null;
-      document.querySelector('.uploaded-file-card')?.remove();
+      removeTyping();
 
       if (data.success) {
         const msg = `Success: ${data.message}`;
         addMessage('bot', msg, [
-          {
-            label: 'Plan My Day',
-            onClick: (e) => {
-              e.target.disabled = true;
-              planMyDay(); }
-          }
+          { label: 'Plan My Day', type: 'planMyDay', day: null, notify: true }
         ]);
       } else {
         addMessage('bot', `Error: ${data.error}`);
       }
     } catch (error) {
       console.error('Upload failed:', error);
+      removeTyping();
       addMessage('bot', 'Upload failed. Try again.');
     } finally {
       sendBtn.disabled = false;
@@ -236,17 +425,24 @@ sendBtn.addEventListener('click', async () => {
   }
 });
 
-async function planMyDay() {
-  addTyping();
+// CHANGED: takes an optional `day` (0=Mon..5=Sat) so the chat button can plan the
+// day the person actually typed, not just today, and an optional `notify` flag.
+// Called with no arguments (the upload flow), it behaves exactly as before.
+async function planMyDay(day = null, { notify = true } = {}) {
+  if (typeof day !== 'number') day = null; // guards against an Event object sneaking in
+  addTyping('', ['Reading your timetable', 'Mapping your route', 'Checking places near each class']);
   try {
-    const response = await fetch('/api/routes/plan-day');
+    const response = await fetch(day === null ? '/api/routes/plan-day' : `/api/routes/plan-day?day=${day}`);
     const data = await response.json();
     removeTyping();
 
     if (data.message) {
-      addMessage('bot', data.message);
+      // CHANGED: chatHistory must update BEFORE addMessage() -- addMessage
+      // now saves chat state (including chatHistory) on every call, so
+      // calling it first would persist chatHistory one turn out of date.
       chatHistory.push({ role: 'model', text: data.message });
       if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+      addMessage('bot', data.message);
       return;
     }
 
@@ -268,22 +464,19 @@ async function planMyDay() {
       });
     }
 
-    scheduleClassNotifications(data.stops);
+    if (notify) scheduleClassNotifications(data.stops);
 
+    // pass stop building IDs to the map page -- computed up front now
+    // (rather than inside a closure) so it's plain, serializable data.
+    const ids = data.stops.map(s => s.building_id).join(',');
     const actions = [
-      {
-        label: 'View on Map',
-        onClick: () => {
-          // pass stop building IDs to the map page
-          const ids = data.stops.map(s => s.building_id).join(',');
-          window.location.href = `/map?stops=${ids}`;
-        }
-      }
+      { label: 'View on Map', type: 'navigate', url: `/map?stops=${ids}` }
     ];
 
-    addMessage('bot', summary, actions);
+    // CHANGED: same ordering fix as above -- chatHistory before addMessage.
     chatHistory.push({ role: 'model', text: summary });
     if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+    addMessage('bot', summary, actions);
   } catch (error) {
     console.error('Plan my day error:', error);
     removeTyping();
@@ -384,14 +577,28 @@ function displayUploadedFile() {
     </div>
     <button class="file-remove" onclick="removeUploadedFile(this)"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x-icon lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
   `;
+  // CHANGED: #fileCard is a fixed placeholder that already lives directly
+  // above the input box (see index.html) -- it used to get MOVED here via
+  // chatMessages.appendChild(fileCard), which is what made it visually land
+  // right above the input bar instead of staying attached to it. Just
+  // leaving it where it already sits in the DOM is the actual fix.
+}
 
-  chatMessages.appendChild(fileCard);
-  chatMessages.scrollTop = chatMessages.scrollHeight;
+// CHANGED: used to permanently delete the #fileCard node from the DOM via
+// .remove(), which broke every attachment attempt after the first (the next
+// displayUploadedFile() call would find #fileCard gone and throw). This now
+// just hides it and clears its content, so the same node can be reused.
+function clearFileCard() {
+  selectedFile = null;
+  const fileCard = document.getElementById('fileCard');
+  if (fileCard) {
+    fileCard.style.display = 'none';
+    fileCard.innerHTML = '';
+  }
 }
 
 function removeUploadedFile(btn) {
-  selectedFile = null;
-  btn.closest('.uploaded-file-card').remove();
+  clearFileCard();
 }
 
 //Dark Mode

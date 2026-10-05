@@ -18,7 +18,7 @@
             body {
                 margin: 0;
                 padding: 0;
-                min-height: 100vh;
+                height: 100vh;
                 width: 100vw;
                 font-family: var(--font-body);
                 background: var(--bg);
@@ -55,22 +55,30 @@
             }
 
             .feedbackmsg {
+                position: fixed; top: 3%; right: 3%;
                 display: none;
                 padding: 10px 14px;
                 border-radius: var(--radius-sm);
                 font-size: 14px;
                 border: 1px solid transparent;
             }
-            .feedbackmsg.show { display: block; }
+            .feedbackmsg.show { display: block; animation: slidein .3s ease-in;}
             .feedbackmsg.error {
                 background: color-mix(in srgb, var(--red-1) 12%, var(--bg));
                 color: var(--red-2);
                 border-color: color-mix(in srgb, var(--red-1) 30%, transparent);
+                animation: slidein .3s ease-in;
             }
             .feedbackmsg.success {
                 background: color-mix(in srgb, var(--green) 12%, var(--bg));
                 color: var(--green);
                 border-color: color-mix(in srgb, var(--green) 30%, transparent);
+                animation: slidein .3s ease-in;
+            }
+            @keyframes slidein {
+                0% { transform: translateX(0); }
+                50% {transform: translateX(-20%);}
+                100% { transform: translateX(0); }
             }
 
             .schedule-input,

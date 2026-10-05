@@ -4,67 +4,42 @@ from dotenv import load_dotenv
 from pathlib import Path
 from google import genai
 from google.genai import types
+from groq import Groq
 
+import concurrent.futures
 import sqlite3
 import os
 import json
 import math
-import PyPDF2
 import re
-import secrets
 import time
+import difflib
+import PyPDF2
 from datetime import datetime
 import uuid
 
 load_dotenv()
-
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
-BOOKING_PASSWORD = os.getenv("BOOKING_PASSWORD")
+ 
 app = Flask(__name__)
 app.config['DATABASE'] = os.path.join(os.path.dirname(__file__), 'instance', 'campus.db')
 app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
-app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
+ 
 _gemini_client = genai.Client()
 
-_rate_limits = {}
-_RATE_LIMIT_WINDOW = 60
-_RATE_LIMITS = {
-    "auth": (5, _RATE_LIMIT_WINDOW),
-    "chat": (30, _RATE_LIMIT_WINDOW),
-    "upload": (10, _RATE_LIMIT_WINDOW),
-}
-
-
-def check_rate_limit(bucket):
-    limit, window = _RATE_LIMITS[bucket]
-    now = time.monotonic()
-    client_key = request.remote_addr or "unknown"
-    entries = [stamp for stamp in _rate_limits.get((bucket, client_key), []) if now - stamp < window]
-    if len(entries) >= limit:
-        _rate_limits[(bucket, client_key)] = entries
-        return False
-    entries.append(now)
-    _rate_limits[(bucket, client_key)] = entries
-    return True
-
-
-def browser_request_is_same_origin():
-    """Reject cross-site browser mutations while allowing non-browser API clients."""
-    origin = request.headers.get("Origin")
-    referer = request.headers.get("Referer")
-    if not origin and not referer:
-        return True
-    expected = request.host_url.rstrip("/")
-    return (origin and origin.rstrip("/") == expected) or (referer and referer.startswith(expected + "/"))
-
-
-@app.before_request
-def protect_mutating_requests():
-    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
-        return None
-    if not browser_request_is_same_origin():
-        return jsonify({"error": "Cross-site request rejected"}), 403
-    return None
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+BOOKING_PASSWORD = os.getenv("BOOKING_PASSWORD")
+GEMINI_MODEL = "gemini-3.5-flash"
+GEMINI_TIMEOUT_SECONDS = 7            # after this, we move on to Groq
+GROQ_MODEL = "openai/gpt-oss-120b"  # swap for any chat model listed in your Groq console
+ 
+# Groq gets its own timeout so the 2nd fallback can't hang forever either
+_groq_client = (
+    Groq(api_key=os.getenv("GROQ_API_KEY"), timeout=10.0)
+    if os.getenv("GROQ_API_KEY") else None
+)
+ 
+# Worker threads let us enforce the 7s limit on the Gemini call
+_llm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
 
 # ---------------------------------------------------------------------------
@@ -97,12 +72,58 @@ def booking_required(f):
     return decorated
 
 # ---------------------------------------------------------------------------
+# Rate limiting & lightweight CSRF guard
+# ---------------------------------------------------------------------------
+_rate_limits = {}
+_RATE_LIMIT_WINDOW = 60
+_RATE_LIMITS = {
+    "auth": (5, _RATE_LIMIT_WINDOW),
+    "chat": (30, _RATE_LIMIT_WINDOW),
+    "upload": (10, _RATE_LIMIT_WINDOW),
+}
+
+
+def check_rate_limit(bucket):
+    """Simple per-IP sliding-window limiter. In-memory, so it resets on restart —
+    fine for a single-instance deploy, not meant to survive multiple workers."""
+    limit, window = _RATE_LIMITS[bucket]
+    now = time.monotonic()
+    client_key = request.remote_addr or "unknown"
+    entries = [stamp for stamp in _rate_limits.get((bucket, client_key), []) if now - stamp < window]
+    if len(entries) >= limit:
+        _rate_limits[(bucket, client_key)] = entries
+        return False
+    entries.append(now)
+    _rate_limits[(bucket, client_key)] = entries
+    return True
+
+
+def browser_request_is_same_origin():
+    """Reject cross-site browser mutations while allowing non-browser API clients
+    (e.g. curl, the CLI tool) that send no Origin/Referer header at all."""
+    origin = request.headers.get("Origin")
+    referer = request.headers.get("Referer")
+    if not origin and not referer:
+        return True
+    expected = request.host_url.rstrip("/")
+    return (origin and origin.rstrip("/") == expected) or (referer and referer.startswith(expected + "/"))
+
+
+@app.before_request
+def protect_mutating_requests():
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    if not browser_request_is_same_origin():
+        return jsonify({"error": "Cross-site request rejected"}), 403
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Database helpers
 # ---------------------------------------------------------------------------
 def get_db():
     conn = sqlite3.connect(app.config['DATABASE'])
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -205,6 +226,26 @@ def init_db():
                 contact TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );         
+
+            CREATE TABLE IF NOT EXISTS query_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                normalized_query TEXT UNIQUE NOT NULL,
+                response_template TEXT NOT NULL,
+                entity_type TEXT,
+                hits INTEGER DEFAULT 1,
+                gemini_version TEXT DEFAULT 'gemini-3.5-flash',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS query_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                query TEXT NOT NULL,
+                response TEXT,
+                user_rating INTEGER,
+                was_helpful BOOLEAN,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
         """)
         db.commit()
         db.execute("""
@@ -256,9 +297,15 @@ def extract_text_from_pdf(pdf_file):
         return None
 
 
-def parse_timetable_text(text):
-    try:
-        prompt = f"""Parse this university timetable and return ONLY valid JSON with no extra text:
+def parse_timetable_with_gemini(text, venue_hints=""):
+    """Primary parser. Returns a dict with a "courses" key, or raises on failure."""
+    # NEW: known campus venues, so abbreviations resolve to real names
+    venue_block = (
+        "KNOWN CAMPUS VENUES (when a venue clearly matches one of these, return that "
+        "venue's full name exactly as listed; otherwise keep the venue as written):\n"
+        f"{venue_hints}\n\n" if venue_hints else ""
+    )
+    prompt = f"""Parse this university timetable and return ONLY valid JSON with no extra text:
 {{
   "courses": [
     {{
@@ -275,46 +322,436 @@ Days must be: Monday, Tuesday, Wednesday, Thursday, Friday, Saturday
 Times in 24-hour format HH:MM
 If a field is not visible use null
 
-TIMETABLE TEXT:
+{venue_block}TIMETABLE TEXT:
 {text[:8000]}
 """
-        gemini_client = _gemini_client
-        response = gemini_client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=prompt,
-        )
-        if response and response.text:
-            raw = response.text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```", 2)[1].strip()
-                if raw.lower().startswith("json"):
-                    raw = raw[4:].strip()
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("courses"), list):
-                return None
-            return parsed
-        return None
+    response = _gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+    )
+    if not response or not response.text:
+        raise ValueError("Gemini returned an empty response")
+
+    raw = response.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1].replace("json", "").strip()
+    return json.loads(raw)
+
+
+def parse_timetable_with_groq(text, venue_hints=""):
+    """Second fallback. Returns a dict with a "courses" key, or raises on failure."""
+    # NEW: same known-venue list as the Gemini parser above
+    venue_block = (
+        "KNOWN CAMPUS VENUES (when a venue clearly matches one of these, return that "
+        "venue's full name exactly as listed; otherwise keep the venue as written):\n"
+        f"{venue_hints}\n\n" if venue_hints else ""
+    )
+    if _groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is not set")
+
+    prompt = f"""Parse this university timetable and return ONLY valid JSON with no extra text, in this exact shape:
+{{
+  "courses": [
+    {{
+      "course_code": "CMP 401",
+      "day": "Monday",
+      "start_time": "09:00",
+      "end_time": "11:00",
+      "venue": "CSC Theatre"
+    }}
+  ]
+}}
+
+Days must be: Monday, Tuesday, Wednesday, Thursday, Friday, Saturday
+Times in 24-hour format HH:MM
+If a field is not visible use null
+
+{venue_block}TIMETABLE TEXT:
+{text[:8000]}
+"""
+    # CHANGED: response_format={"type": "json_object"} (Groq's strict JSON mode)
+    # was causing a hard failure -- "Failed to validate JSON...failed_generation: ''"
+    # -- meaning the model's raw output didn't satisfy Groq's own validator and
+    # Groq discarded it entirely, giving back nothing to even parse. Dropping
+    # strict mode and instead instructing + lenient-parsing the output (the
+    # same approach that already works fine for the Gemini parser above) avoids
+    # relying on that validator at all.
+    resp = _groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": (
+                "You extract structured timetable data as JSON. Respond with ONLY the JSON "
+                "object described by the user -- no explanation, no preamble, no markdown "
+                "code fences, no reasoning shown, nothing before or after the JSON."
+            )},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.2,
+        max_tokens=2000,
+    )
+    raw = (resp.choices[0].message.content or "").strip()
+    if not raw:
+        raise ValueError("Groq returned an empty response")
+
+    if raw.startswith("```"):
+        raw = raw.split("```")[1].replace("json", "").strip()
+
+    # NEW: safety net for when the model adds a stray sentence before/after the
+    # JSON despite being told not to -- pull out just the {...} block rather
+    # than failing the whole parse over a wrapper sentence.
+    if not raw.startswith("{"):
+        start, end = raw.find("{"), raw.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            raw = raw[start:end + 1]
+
+    return json.loads(raw)
+
+
+def parse_timetable_text(text, venue_hints=""):
+    """
+    Tries Gemini (7s limit) -> Groq for timetable parsing, mirroring the same
+    fallback pattern used for /api/chat. Returns the parsed dict, or None if
+    both providers fail so the caller can show a "please paste as text" error.
+    """
+    future = _llm_pool.submit(parse_timetable_with_gemini, text, venue_hints)
+    try:
+        result = future.result(timeout=GEMINI_TIMEOUT_SECONDS)
+        if result:
+            return result
+        print("Gemini timetable parse returned nothing, trying Groq")
+    except concurrent.futures.TimeoutError:
+        print(f"Gemini timetable parse took longer than {GEMINI_TIMEOUT_SECONDS}s, trying Groq")
     except Exception as e:
-        print(f"Parse error: {e}")
-        return None
+        print(f"Gemini timetable parse error: {e}, trying Groq")
 
-
-def get_building_id_from_venue(venue_name, db):
-    if not venue_name:
-        return None
-    venue_lower = venue_name.lower()
-
-    buildings = db.execute("SELECT * FROM buildings").fetchall()
-    for b in buildings:
-        if b['name'].lower() in venue_lower or (b['short_name'] and b['short_name'].lower() in venue_lower):
-            return b['id']
-
-    spaces = db.execute("SELECT * FROM spaces").fetchall()
-    for s in spaces:
-        if s['name'].lower() in venue_lower or (s['short_code'] and s['short_code'].lower() in venue_lower):
-            return s['building_id']
+    try:
+        result = parse_timetable_with_groq(text, venue_hints)
+        if result:
+            return result
+        print("Groq timetable parse returned nothing")
+    except Exception as e:
+        print(f"Groq timetable parse error: {e}")
 
     return None
+
+
+# NEW: lets someone just type their courses straight into the chat box
+# ("Monday CMP 441 – TLT A CMP 411 – FSCLR1...") instead of having to use the
+# separate upload form, and then say "plan my day" to get a route. Both
+# helpers below are deliberately cheap regex checks — they run on every chat
+# message, so we don't want to burn an LLM call just to decide whether a
+# message MIGHT be a timetable before we've decided it's worth parsing.
+#
+# Matches things like "CMP 441 – TLT A" or "CMP441-TLT A": 2-6 uppercase
+# letters, optional space, 3 digits, then a hyphen/en-dash/em-dash, then the
+# venue text. Case-insensitive so "cmp 441" still counts.
+_COURSE_CODE_PATTERN = re.compile(r'[A-Za-z]{2,6}\s?\d{3}\s*[-\u2013\u2014]\s*\S+')
+
+# "plan my day", "plan my week", "plan today's route", "plan my schedule", etc.
+_PLAN_MY_DAY_PATTERN = re.compile(r'\bplan\s+(?:my|the|today\'?s?)\s*(?:day|week|route|schedule)\b', re.IGNORECASE)
+
+
+def looks_like_inline_timetable(text, min_matches=2):
+    """True if `text` contains at least `min_matches` course-code/venue pairs,
+    e.g. 'CMP 441 – TLT A'. Two matches is a deliberately conservative bar —
+    a single stray course-code-looking mention in an unrelated question
+    shouldn't trigger a full timetable parse."""
+    if not text:
+        return False
+    return len(_COURSE_CODE_PATTERN.findall(text)) >= min_matches
+
+
+def wants_plan_my_day(text):
+    """True if the message is asking the assistant to plan the day/week/route."""
+    if not text:
+        return False
+    return bool(_PLAN_MY_DAY_PATTERN.search(text))
+
+
+def extract_named_day(text):
+    """If the message explicitly names a weekday ('plan my day for Wednesday'),
+    return its day_of_week index (0=Monday...5=Saturday); otherwise None, so
+    the caller knows to default to today instead."""
+    if not text:
+        return None
+    lower = text.lower()
+    for name, idx in DAYS_MAP.items():
+        if name in lower:
+            return idx
+    return None
+
+
+def safe_day_name(day_num):
+    """DAY_NAMES only covers Monday-Saturday (this schema has no Sunday
+    classes), but datetime.now().weekday() can return 6 for Sunday. Guards
+    every place that turns a day number into display text so a chat request
+    made on a Sunday can't ever crash with an IndexError."""
+    if day_num is not None and 0 <= day_num < len(DAY_NAMES):
+        return DAY_NAMES[day_num]
+    return "today"
+
+
+# NEW: people typing classes into chat usually list them in order without
+# giving times ("Monday CMP 441 – TLT A CMP 411 – FSCLR1"). The parser
+# correctly returns null for those times, but the timetables table needs a
+# start/end time on every row (and route ordering sorts by start_time), so
+# without this step every such course was being skipped as "invalid".
+# This fills in placeholder times ONLY for courses that have none, keeping
+# the order the person typed them in. Real times are never overwritten.
+def fill_missing_times(schedule, first_start_minutes=8 * 60, slot_minutes=60):
+    """
+    Returns (schedule, times_assumed). For each day, courses missing both
+    start and end time get consecutive one-hour slots starting at 08:00, in
+    listed order. A course with only one of the two gets the other side set
+    one hour away. `times_assumed` is True if anything was filled in, so the
+    caller can tell the person we guessed instead of pretending we knew.
+    """
+    def to_hhmm(total_minutes):
+        # Clamp so a very long list can never produce an invalid time like 25:00
+        total_minutes = max(0, min(total_minutes, 23 * 60 + 59))
+        return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+    def to_minutes(hhmm):
+        h, m = hhmm.split(":")
+        return int(h) * 60 + int(m)
+
+    times_assumed = False
+    next_slot_by_day = {}  # day name -> next free slot start (minutes)
+
+    for course in schedule.get("courses", []):
+        start, end = course.get("start_time"), course.get("end_time")
+        day_key = (course.get("day") or "").strip().lower()
+
+        try:
+            if not start and not end:
+                slot = next_slot_by_day.get(day_key, first_start_minutes)
+                course["start_time"] = to_hhmm(slot)
+                course["end_time"] = to_hhmm(slot + slot_minutes)
+                next_slot_by_day[day_key] = slot + slot_minutes
+                times_assumed = True
+            elif start and not end:
+                course["end_time"] = to_hhmm(to_minutes(start) + slot_minutes)
+                times_assumed = True
+            elif end and not start:
+                course["start_time"] = to_hhmm(to_minutes(end) - slot_minutes)
+                times_assumed = True
+        except (ValueError, AttributeError):
+            # Malformed time string from the model — leave the course as-is
+            # and let store_parsed_schedule() skip it like it always has.
+            continue
+
+    return schedule, times_assumed
+
+
+def format_day_plan_as_chat_reply(plan, day_name, times_assumed=False):
+    """
+    Turns the dict returned by build_day_plan() into a short, friendly chat
+    reply — matching the same conversational tone as the main system prompt
+    (contractions, no raw field names, no bullet-point dumping of JSON).
+    """
+    if plan.get("message"):
+        # No route to build (single class, everything in one building, etc.)
+        # — just relay the plain-English message build_day_plan() already
+        # generated for exactly this situation.
+        return f"For {day_name}: {plan['message']}"
+
+    stops = plan.get("stops", [])
+    route = plan.get("route") or {}
+    total_minutes = route.get("total_walk_minutes", 0)
+    total_distance = route.get("total_distance_meters", 0)
+
+    # Build a short "CMP 441 → CMP 411 → CMP 491" style sequence from the
+    # course codes, so the person can see the shape of their day at a glance.
+    sequence = " → ".join(s["course_code"] for s in stops if s.get("course_code"))
+
+    reply = f"Here's your {day_name} plan: {sequence}. "
+    reply += f"That's about {total_distance}m of walking between classes, roughly {total_minutes} minutes total. "
+
+    breaks = plan.get("breaks", [])
+    if breaks:
+        first_break = breaks[0]
+        gap = first_break.get("gap_minutes")
+        after = first_break.get("after_course")
+        nearest = first_break.get("nearest_facility")
+        reply += f"You've got a {gap}-minute gap after {after}"
+        if nearest:
+            reply += f" — {nearest.get('name', 'a nearby spot')} is close by if you want to wait somewhere."
+        else:
+            reply += "."
+    # (Removed the old "no long gaps, tight schedule" sentence: with placeholder
+    # times it would be a claim we can't actually back up.)
+    if times_assumed:
+        reply = reply.rstrip()  # avoid a double space before the note
+        reply += " You didn't give times, so I assumed back-to-back classes in the order you listed them."
+
+    skipped = plan.get("skipped", [])
+    if skipped:
+        names = sorted({sk["venue"] for sk in skipped if sk.get("venue")})
+        listed = f" ({', '.join(names)})" if names else ""
+        reply += f" Heads up, I couldn't place {len(skipped)} of your venues on the map{listed} — an admin may need to add them."
+
+    return reply.strip()
+
+
+# NEW: strips a venue/code down to lowercase letters and digits only, so
+# "FSCLR1", "FSCLR 1", "fsclr-1" and "F.S.C.L.R. 1" all compare as equal.
+# The old matcher compared raw strings, so a stored code with a space or a
+# hyphen never matched what a student typed without one.
+def normalize_venue_key(text):
+    return re.sub(r'[^a-z0-9]', '', (text or '').lower())
+
+
+# CHANGED: was a single raw-substring check. It now tries progressively looser
+# matches and stops at the first layer that finds something:
+#   1) exact match after normalization (name / short_name / short_code)
+#   2) a known name or code appears INSIDE the venue text (longest wins, so
+#      "tlt2b" beats a shorter "tlt")
+#   3) the venue text appears inside a known name (only if unambiguous)
+#   4) close fuzzy match (handles a one-letter typo)
+# Returns the building id to route to, or None if nothing convincing matches.
+def get_building_id_from_venue(venue_name, db):
+    venue_key = normalize_venue_key(venue_name)
+    if not venue_key:
+        return None
+
+    # Build a flat list of (normalized_label, building_id) candidates from
+    # buildings AND spaces. A space resolves to the building it lives in;
+    # spaces with no building_id are skipped because there's nothing to route to.
+    candidates = []
+    for b in db.execute("SELECT id, name, short_name FROM buildings").fetchall():
+        for label in (b['name'], b['short_name']):
+            key = normalize_venue_key(label)
+            if key:
+                candidates.append((key, b['id']))
+    for sp in db.execute("SELECT building_id, name, short_code FROM spaces").fetchall():
+        if sp['building_id'] is None:
+            continue
+        for label in (sp['name'], sp['short_code']):
+            key = normalize_venue_key(label)
+            if key:
+                candidates.append((key, sp['building_id']))
+
+    # 1) exact
+    for key, building_id in candidates:
+        if key == venue_key:
+            return building_id
+
+    # 2) a known label sits inside the venue text (min length 3 to avoid
+    #    tiny labels matching by accident); prefer the longest label
+    inside = [(key, bid) for key, bid in candidates if len(key) >= 3 and key in venue_key]
+    if inside:
+        return max(inside, key=lambda kb: len(kb[0]))[1]
+
+    # 3) the venue text sits inside a known label; only trust it if every
+    #    hit points at the same building, otherwise it's ambiguous
+    if len(venue_key) >= 4:
+        contains = {bid for key, bid in candidates if venue_key in key}
+        if len(contains) == 1:
+            return next(iter(contains))
+
+    # 4) fuzzy fallback with a high cutoff so it only forgives typos
+    keys = [key for key, _ in candidates]
+    close = difflib.get_close_matches(venue_key, keys, n=1, cutoff=0.85)
+    if close:
+        for key, building_id in candidates:
+            if key == close[0]:
+                return building_id
+
+    return None
+
+
+# NEW: a compact "Name (CODE)" list of every known venue. It's handed to the
+# timetable parser so it can turn what the student typed ("TLT A") into the
+# campus's real name ("Twin Lecture Theatre A"), the same bridging the chat
+# assistant already does well because it can see the campus data.
+def get_venue_hints(db, max_chars=3500):
+    parts = []
+    for b in db.execute("SELECT name, short_name FROM buildings").fetchall():
+        parts.append(f"{b['name']} ({b['short_name']})" if b['short_name'] else b['name'])
+    for sp in db.execute("SELECT name, short_code FROM spaces").fetchall():
+        parts.append(f"{sp['name']} ({sp['short_code']})" if sp['short_code'] else sp['name'])
+    return "; ".join(parts)[:max_chars]
+
+
+# NEW: pulled out into shared constants so upload_timetable(), the inline
+# chat-timetable feature below, and calculate_energy_between_classes() all
+# agree on the same day-name <-> day-of-week mapping instead of each having
+# their own copy that could drift out of sync.
+DAYS_MAP = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5}
+DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+
+# NEW: this is the insertion logic that used to live inline inside
+# upload_timetable(). Pulling it out means the new "just type your courses
+# into chat" feature further down can reuse the EXACT same parsing/storage
+# rules (same day validation, same venue-to-building resolution) instead of
+# duplicating that logic and risking the two paths drifting apart.
+def store_parsed_schedule(schedule, session_id, db, clear_mode="all"):
+    """
+    Takes the dict returned by parse_timetable_text() (i.e. {"courses": [...]})
+    and writes valid rows into the `timetables` table for this session.
+
+    clear_mode controls what gets wiped before inserting:
+      - "all":        delete every existing row for this session first. This is
+                       what /api/timetable/upload has always done (a fresh
+                       upload replaces the whole week).
+      - "days_only":  delete only the rows for the specific day(s) present in
+                       `schedule`, leaving any other already-stored days alone.
+                       Used by the inline chat feature, since someone typing
+                       "here's my Monday classes" into chat shouldn't silently
+                       wipe a full week they uploaded earlier via a PDF.
+
+    Returns (inserted_count, skipped_courses) so callers can build their own
+    success/error messages.
+    """
+    courses = schedule.get('courses', []) if schedule else []
+
+    if clear_mode == "all":
+        db.execute("DELETE FROM timetables WHERE session_id = ?", (session_id,))
+    elif clear_mode == "days_only":
+        # Figure out which day_of_week values this batch actually covers,
+        # and only clear those — everything else stored for this session
+        # (e.g. other days from an earlier full-week upload) is left intact.
+        days_present = set()
+        for course in courses:
+            day_raw = (course.get('day') or '').strip().lower()
+            if day_raw in DAYS_MAP:
+                days_present.add(DAYS_MAP[day_raw])
+        for day_num in days_present:
+            db.execute(
+                "DELETE FROM timetables WHERE session_id = ? AND day_of_week = ?",
+                (session_id, day_num)
+            )
+    # any other value of clear_mode: don't clear anything (append-only)
+
+    skipped_courses = []
+    inserted_count = 0
+
+    for course in courses:
+        course_code = course.get('course_code') or ''
+        start_time = course.get('start_time') or ''
+        end_time = course.get('end_time') or ''
+        day_raw = (course.get('day') or '').strip().lower()
+
+        if not course_code or not start_time or not end_time or day_raw not in DAYS_MAP:
+            skipped_courses.append(course)
+            continue
+
+        day_num = DAYS_MAP[day_raw]
+        building_id = get_building_id_from_venue(course.get('venue', ''), db)
+
+        db.execute("""
+            INSERT INTO timetables
+            (session_id, building_id, course_code, day_of_week, start_time, end_time, venue)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            session_id, building_id, course_code, day_num, start_time, end_time,
+            course.get('venue') or ''
+        ))
+        inserted_count += 1
+
+    db.commit()
+    return inserted_count, skipped_courses
 
 
 def calculate_energy_between_classes(db, session_id):
@@ -368,7 +805,7 @@ def calculate_energy_between_classes(db, session_id):
             'estimated_steps': steps,
             'estimated_calories': round(calories, 1),
             'tight': time_gap < 15,  # Flag if less than 15 minutes
-            'day': ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][current['day_of_week']]
+            'day': DAY_NAMES[current['day_of_week']]  # NEW: uses the shared constant defined above
         }
         insights.append(insight)
     
@@ -377,8 +814,6 @@ def calculate_energy_between_classes(db, session_id):
 
 @app.route("/api/timetable/upload", methods=["POST"])
 def upload_timetable():
-    if not check_rate_limit("upload"):
-        return jsonify({"success": False, "error": "Too many uploads. Please try again later."}), 429
     session_id = get_session_id()
     db = get_db()
 
@@ -404,7 +839,7 @@ def upload_timetable():
                 "error": "Please upload a text-based PDF or paste your timetable as text."
             }), 400
 
-        schedule = parse_timetable_text(text)
+        schedule = parse_timetable_text(text, get_venue_hints(db))  # CHANGED: passes known venues
 
         if not schedule or 'courses' not in schedule:
             return jsonify({
@@ -412,50 +847,27 @@ def upload_timetable():
                 "error": "Could not parse timetable. Try pasting it as plain text instead."
             }), 400
         
-        # Clear old timetables for this session
-        db.execute("DELETE FROM timetables WHERE session_id = ?", (session_id,))
-        
-        # Store in database
-        days_map = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5}
+        # CHANGED: this used to be ~25 lines of inline day-mapping + insert
+        # logic duplicated here. It now calls the shared helper above (added
+        # so the new inline chat-timetable feature can reuse the exact same
+        # rules instead of a second, possibly-drifting copy).
+        inserted_count, skipped_courses = store_parsed_schedule(
+            schedule, session_id, db, clear_mode="all"
+        )
 
-        skipped_courses = []
-        for course in schedule['courses']:
-            course_code = course.get('course_code') or ''
-            start_time = course.get('start_time') or ''
-            end_time = course.get('end_time') or ''
-            day_raw = (course.get('day') or '').strip().lower()
-
-            if not course_code or not start_time or not end_time or day_raw not in days_map:
-                skipped_courses.append(course)
-                continue
-
-            day_num = days_map[day_raw]
-            building_id = get_building_id_from_venue(course.get('venue', ''), db)
-
-            db.execute("""
-                INSERT INTO timetables 
-                (session_id, building_id, course_code, day_of_week, start_time, end_time, venue)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                session_id, building_id, course_code, day_num, start_time, end_time,
-                course.get('venue') or ''
-            ))
-        
-        db.commit()
-        
         # Calculate energy insights
         insights = calculate_energy_between_classes(db, session_id)
         db.close()
         
         return jsonify({
             "success": True,
-            "courses_extracted": len(schedule['courses']) - len(skipped_courses),
+            "courses_extracted": inserted_count,
             "courses_skipped": len(skipped_courses),
             "skipped_courses": skipped_courses,
             "courses": schedule['courses'],
             "energy_insights": insights,
             "message": (
-                f"Extracted {len(schedule['courses']) - len(skipped_courses)} courses"
+                f"Extracted {inserted_count} courses"
                 + (f" ({len(skipped_courses)} couldn't be parsed)" if skipped_courses else "")
             )
         })
@@ -501,14 +913,8 @@ def get_user_timetable():
         print(f"Get timetable error: {str(e)}")
         return jsonify({"error": str(e)}), 500
 
-# ---------------------------------------------------------------------------
-# Chat Routes
-# ---------------------------------------------------------------------------
-@app.route("/api/chat", methods=["POST"])
-def chat():
-    if not check_rate_limit("chat"):
-        return jsonify({"error": "Too many requests. Please try again later."}), 429
-    find_nearby_declaration = types.FunctionDeclaration(
+GEMINI_TOOLS = types.Tool(function_declarations=[
+    types.FunctionDeclaration(
         name="find_nearby_spaces",
         description="Find campus buildings or spaces near a given location, within a radius",
         parameters=types.Schema(
@@ -518,142 +924,193 @@ def chat():
                 "lng": types.Schema(type="NUMBER", description="User longitude"),
                 "radius": types.Schema(type="NUMBER", description="Search radius in meters, default 300"),
             },
-            required=["lat", "lng"]
-        )
+            required=["lat", "lng"],
+        ),
     )
-    tools = types.Tool(function_declarations=[find_nearby_declaration])
+])
+ 
+# Same tool, in the OpenAI-style format that Groq expects
+GROQ_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "find_nearby_spaces",
+        "description": "Find campus buildings or spaces near a given location, within a radius",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "lat": {"type": "number", "description": "User latitude"},
+                "lng": {"type": "number", "description": "User longitude"},
+                "radius": {"type": "number", "description": "Search radius in meters, default 300"},
+            },
+            "required": ["lat", "lng"],
+        },
+    },
+}]
+ 
+ 
+def _run_nearby_tool(args):
+    """Runs find_nearby_spaces with its own DB connection (safe inside worker threads)."""
+    clean = {k: args[k] for k in ("lat", "lng", "radius") if args.get(k) is not None}
+    if "lat" not in clean or "lng" not in clean:
+        return []
+    db = get_db()
+    try:
+        return find_nearby_spaces(db, **clean)
+    finally:
+        db.close()
+ 
+ 
+def ask_gemini(system_prompt, history, query):
+    """Primary model. Returns reply text; raises on any failure."""
+    contents = []
+    for msg in history[-6:]:
+        role = "user" if msg.get("role") == "user" else "model"
+        contents.append(types.Content(role=role, parts=[types.Part(text=msg.get("text", ""))]))
+    contents.append(types.Content(role="user", parts=[types.Part(text=query)]))
+ 
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        tools=[GEMINI_TOOLS],
+        thinking_config=types.ThinkingConfig(thinking_level="low"),
+    )
+ 
+    response = _gemini_client.models.generate_content(
+        model=GEMINI_MODEL, config=config, contents=contents
+    )
+ 
+    part = response.candidates[0].content.parts[0]
+    if part.function_call:
+        fn_name = part.function_call.name
+        fn_args = dict(part.function_call.args)
+        result_data = _run_nearby_tool(fn_args) if fn_name == "find_nearby_spaces" else []
+ 
+        contents.append(response.candidates[0].content)
+        contents.append(types.Content(
+            role="user",
+            parts=[types.Part.from_function_response(
+                name=fn_name, response={"result": result_data}
+            )],
+        ))
+        response = _gemini_client.models.generate_content(
+            model=GEMINI_MODEL, config=config, contents=contents
+        )
+ 
+    return (response.text or "").strip()
+ 
+ 
+def ask_groq(system_prompt, history, query):
+    """Second fallback. Returns reply text; raises on any failure."""
+    if _groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is not set")
+ 
+    messages = [{"role": "system", "content": system_prompt}]
+    for msg in history[-6:]:
+        role = "user" if msg.get("role") == "user" else "assistant"
+        messages.append({"role": role, "content": msg.get("text", "")})
+    messages.append({"role": "user", "content": query})
+ 
+    resp = _groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        tools=GROQ_TOOLS,
+        tool_choice="auto",
+        temperature=0.6,
+        max_tokens=400,
+    )
+    msg = resp.choices[0].message
+ 
+    if msg.tool_calls:
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [{
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+            } for tc in msg.tool_calls],
+        })
+        for tc in msg.tool_calls:
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = _run_nearby_tool(args) if tc.function.name == "find_nearby_spaces" else []
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": json.dumps(result),
+            })
+ 
+        resp = _groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            temperature=0.6,
+            max_tokens=400,
+        )
+        msg = resp.choices[0].message
+ 
+    return (msg.content or "").strip()
+ 
+ 
+def get_ai_response(system_prompt, history, query):
+    """
+    Tries Gemini (7s limit) -> Groq. Returns (text, provider),
+    or (None, None) if both fail so the caller can use offline mode.
+    """
+    # 1) Gemini, with a hard 7-second limit
+    future = _llm_pool.submit(ask_gemini, system_prompt, history, query)
+    try:
+        text = future.result(timeout=GEMINI_TIMEOUT_SECONDS)
+        if text:
+            return text, "gemini"
+        print("Gemini returned an empty response, trying Groq")
+    except concurrent.futures.TimeoutError:
+        print(f"Gemini took longer than {GEMINI_TIMEOUT_SECONDS}s, trying Groq")
+    except Exception as e:
+        print(f"Gemini error: {e}, trying Groq")
+ 
+    # 2) Groq
+    try:
+        text = ask_groq(system_prompt, history, query)
+        if text:
+            return text, "groq"
+        print("Groq returned an empty response, going offline")
+    except Exception as e:
+        print(f"Groq error: {e}, going offline")
+ 
+    # 3) Caller falls back to keyword-based offline mode
+    return None, None
+ 
+
+# ---------------------------------------------------------------------------
+# Chat Routes
+# ---------------------------------------------------------------------------
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    if not check_rate_limit("chat"):
+        return jsonify({"error": "Too many requests. Please try again later."}), 429
+
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "No data received"}), 400
-            
+
         query = (data.get("query") or "").strip()
         history = data.get("history", [])
         lat = data.get("lat")
         lng = data.get("lng")
         weather = data.get("weather", "").strip()
-        
+
         if not query:
             return jsonify({"error": "Empty query"}), 400
 
         db = get_db()
         try:
-            context_text = get_cached_context()
-        except Exception as db_err:
-            db.close()
-            print(f"DB error: {db_err}")
-            return jsonify({"error": f"Database error: {str(db_err)}"}), 500
+            payload = process_chat_request(query, history=history, lat=lat, lng=lng, weather=weather, db=db)
         finally:
             db.close()
 
-        system_prompt = f"""You are the MOAUM Navigator assistant for Moses Orshio Adasu University (MOAUM), Makurdi, Benue State, Nigeria.
-You help students, staff and visitors find buildings, offices, spaces and walking routes on campus.
-
-You are a friendly campus assistant.
-
-Rules:
-- Respond like a helpful student, not a formal document.
-- Use contractions (it's, here's, you'll).
-- Keep responses under 80 words unless more detail is requested.
-- Avoid bullet points unless listing multiple items.
-- Don't repeat database field names like "Department:" or "Contact Number:".
-- Sound conversational and natural.
-- If giving a phone number, suggest calling ahead if appropriate.
-- If information might change, mention that politely.
-- You have access to weather forecasts mention them in the reply if asked or temperature is above average.
-- prompt users to use get directions feature on the map if they ask how to get somewhere.
--IMPORTANT — venues are often abbreviated (e.g. "MCLT", "TLT A", "AUD I", "CHM LT").
-If the document includes a legend or key explaining these abbreviations (often near
-the end, e.g. "MCLT - Mathematics/Computer Science Lecture Theatre"), use it to
-expand each venue into its full name in the "venue" field. If a time slot contains
-multiple courses for different levels, extract each as a separate entry.
--In timetables, venues and courses are usually always in one cell, separated by a dash "-" or an em-dash "—" (e.g., CMP 468 - MCLT) MCLT  is the venue and CMP 468 is the course code (remember this for parsing and day planning)
-{context_text}
-"""
-        if lat is not None and lng is not None:
-            system_prompt += f"\n\nUSER'S CURRENT LOCATION: latitude {lat}, longitude {lng}. Use these exact coordinates when calling find_nearby_spaces if the user asks what's near them."
-        if weather:
-            system_prompt += f"\n\nCURRENT WEATHER IN MAKURDI: {weather}"
-
-        contents = []
-        for msg in history[-6:]:
-            role = "user" if msg.get("role") == "user" else "model"
-            contents.append(types.Content(role=role, parts=[types.Part(text=msg.get("text", ""))]))
-        contents.append(types.Content(role="user", parts=[types.Part(text=query)]))
-
-        try:
-            gemini_client = _gemini_client
-            response = gemini_client.models.generate_content(
-                model="gemini-3.5-flash",
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    tools=[tools],
-                    thinking_config=types.ThinkingConfig(thinking_level="low")
-                ),
-                contents=contents,
-            )
-
-            part = response.candidates[0].content.parts[0]
-            if part.function_call:
-                fn_name = part.function_call.name
-                fn_args = dict(part.function_call.args)
-
-                if fn_name == "find_nearby_spaces":
-                    db = get_db()
-                    result_data = find_nearby_spaces(db, **fn_args)
-                    db.close()
-
-                contents.append(response.candidates[0].content)
-                contents.append(types.Content(
-                    role="user",
-                    parts=[types.Part.from_function_response(
-                        name=fn_name,
-                        response={"result": result_data}
-                    )]
-                ))
-
-                response = gemini_client.models.generate_content(
-                    model="gemini-3.5-flash",
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        tools=[tools],
-                        thinking_config=types.ThinkingConfig(thinking_level="low")
-                    ),
-                    contents=contents,
-                )
-
-            response_text = response.text.strip()
-        except Exception as gemini_err:
-            print(f"Gemini error: {gemini_err}")
-            db = get_db()
-            buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
-            offices   = [dict(o) for o in db.execute("SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id").fetchall()]
-            spaces    = [dict(s) for s in db.execute("SELECT s.*, b.name as building_name FROM spaces s LEFT JOIN buildings b ON s.building_id=b.id").fetchall()]
-            db.close()
-            fallback_response, building_ids = fallback_chatbot(query, buildings, offices, spaces)
-            matched_building = next((b for b in buildings if b["id"] in building_ids), None) if building_ids else None
-            return jsonify({
-                "response": fallback_response + " *(Offline mode — AI temporarily unavailable)*",
-                "matched_building": matched_building,
-                "redirect": matched_building is not None,
-                "map_url": url_for("map_view", highlight=matched_building["id"]) if matched_building else None,
-                "fallback": True
-            })
-
-        matched_building = None
-        db = get_db()
-        buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
-        for b in buildings:
-            if b["name"].lower() in response_text.lower():
-                matched_building = b
-                break
-
-        return jsonify({
-            "response": response_text,
-            "matched_building": matched_building,
-            "redirect": matched_building is not None,
-            "map_url": url_for("map_view", highlight=matched_building["id"]) if matched_building else None,
-        })
+        return jsonify(payload)
 
     except Exception as e:
         import traceback
@@ -682,17 +1139,896 @@ def get_cached_context():
         _campus_context_dirty = False
     return _campus_context_cache
 
+
+# ---------------------------------------------------------------------------
+# Template cache — stores normalized query -> response, so a question we've
+# already answered once can be reused instantly instead of hitting Gemini/Groq
+# again. Anything location-, weather-, or session-specific is deliberately
+# NEVER baked into what gets stored here — see enrich_with_dynamic_info().
+# ---------------------------------------------------------------------------
+def substitute_placeholders(response_text, replacements, db):
+    """Replace {placeholder} instances in a response with known entity names,
+    and strip any that couldn't be filled so we never show literal '{building}'."""
+    if not response_text:
+        return response_text
+
+    for entity_type, entity_name in replacements.items():
+        placeholder = f"{{{entity_type}}}"
+        response_text = re.sub(re.escape(placeholder), entity_name, response_text, flags=re.IGNORECASE)
+
+    response_text = re.sub(r'\{[a-z_]+\}', '', response_text, flags=re.IGNORECASE)
+    response_text = re.sub(r'\s+', ' ', response_text).strip()
+    return response_text
+
+
+WALK_METERS_PER_MINUTE = 80  # matches the convention used by the A* / plan-my-day routes
+
+
+def haversine_distance(lat1, lon1, lat2, lon2):
+    """Great-circle distance in meters between two lat/lng points."""
+    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371000 * 2 * math.asin(math.sqrt(a))
+
+
+def get_compass_direction(lat1, lon1, lat2, lon2):
+    """8-point compass direction from point 1 to point 2 (e.g. 'northeast')."""
+    dlat = lat2 - lat1
+    dlon = (lon2 - lon1) * math.cos(math.radians(lat1))
+    angle = math.degrees(math.atan2(dlon, dlat)) % 360
+    directions = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']
+    return directions[round(angle / 45) % 8]
+
+
+def get_nearby_buildings(building, db, max_distance=150, limit=2):
+    """Buildings within max_distance meters of `building`, closest first. Static — safe to cache."""
+    rows = db.execute("SELECT * FROM buildings WHERE id != ?", (building['id'],)).fetchall()
+    nearby = []
+    for row in rows:
+        b = dict(row)
+        dist = haversine_distance(building['latitude'], building['longitude'], b['latitude'], b['longitude'])
+        if dist <= max_distance:
+            b['distance_meters'] = round(dist)
+            b['direction'] = get_compass_direction(building['latitude'], building['longitude'], b['latitude'], b['longitude'])
+            nearby.append(b)
+    nearby.sort(key=lambda x: x['distance_meters'])
+    return nearby[:limit]
+
+
+def get_building_offices(building_id, db):
+    """Offices with a usable phone/contact in this building. Static — safe to cache."""
+    return [dict(o) for o in db.execute(
+        "SELECT * FROM offices WHERE building_id=? AND contact IS NOT NULL AND TRIM(contact) != ''",
+        (building_id,)
+    ).fetchall()]
+
+
+def resolve_building_for_entity(entity_name, db):
+    """Given a matched entity name (building, space, or office), return its parent building dict."""
+    if not entity_name:
+        return None
+    name_lower = entity_name.lower().strip()
+
+    b = db.execute(
+        "SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=?",
+        (name_lower, name_lower)
+    ).fetchone()
+    if b:
+        return dict(b)
+
+    s = db.execute(
+        "SELECT building_id FROM spaces WHERE LOWER(name)=? OR LOWER(short_code)=?",
+        (name_lower, name_lower)
+    ).fetchone()
+    if s and s['building_id']:
+        b = db.execute("SELECT * FROM buildings WHERE id=?", (s['building_id'],)).fetchone()
+        if b:
+            return dict(b)
+
+    o = db.execute("SELECT building_id FROM offices WHERE LOWER(name)=?", (name_lower,)).fetchone()
+    if o and o['building_id']:
+        b = db.execute("SELECT * FROM buildings WHERE id=?", (o['building_id'],)).fetchone()
+        if b:
+            return dict(b)
+
+    return None
+
+
+def find_building_for_response(response_text, query, replacements, db):
+    """Best-effort lookup of which building a generated response/query is about (for the map buttons)."""
+    query_lower = query.lower()
+
+    buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
+    for b in buildings:
+        if b["name"].lower() in response_text.lower():
+            return b
+
+    space = db.execute(
+        "SELECT building_id FROM spaces WHERE LOWER(name) LIKE ? OR LOWER(short_code) LIKE ? LIMIT 1",
+        (f"%{query_lower}%", f"%{query_lower}%")
+    ).fetchone()
+    if space and space['building_id']:
+        b = db.execute("SELECT * FROM buildings WHERE id=?", (space['building_id'],)).fetchone()
+        if b:
+            return dict(b)
+
+    office = db.execute(
+        "SELECT building_id FROM offices WHERE LOWER(name) LIKE ? LIMIT 1",
+        (f"%{query_lower}%",)
+    ).fetchone()
+    if office and office['building_id']:
+        b = db.execute("SELECT * FROM buildings WHERE id=?", (office['building_id'],)).fetchone()
+        if b:
+            return dict(b)
+
+    if replacements:
+        entity_name = list(replacements.values())[0]
+        b = db.execute("SELECT * FROM buildings WHERE LOWER(name) LIKE ?", (f"%{entity_name.lower()}%",)).fetchone()
+        if b:
+            return dict(b)
+
+    return None
+
+
+def enrich_with_dynamic_info(response_text, matched_building, user_lat, user_lng, weather_str):
+    """
+    Append request-specific, time-specific info (the asker's live distance + the
+    current weather already fetched client-side) to an otherwise-static response.
+    Called ONCE, right before a response is returned — never before it's stored
+    in query_responses, so cached templates themselves never go stale.
+    """
+    if not matched_building:
+        return response_text
+
+    extra = []
+
+    if user_lat is not None and user_lng is not None:
+        try:
+            dist_m = haversine_distance(float(user_lat), float(user_lng),
+                                         matched_building['latitude'], matched_building['longitude'])
+            if dist_m < 25:
+                extra.append("You're right there.")
+            else:
+                walk_min = max(1, round(dist_m / WALK_METERS_PER_MINUTE))
+                extra.append(f"You're about {round(dist_m)}m away — roughly a {walk_min}-minute walk.")
+        except (TypeError, ValueError):
+            pass
+
+    if weather_str:
+        extra.append(f"It's currently {weather_str} out there.")
+
+    if extra:
+        return response_text.rstrip() + " " + " ".join(extra)
+    return response_text
+
+
+def normalize_query(query):
+    """Normalize a query by replacing known entity names with placeholders, so
+    'where is CSC theatre' and 'where is the library' can share the SAME cache
+    key shape ('where is [building]') while still resolving to the right entity."""
+    query_clean = re.sub(r'[?!.,;]', '', query).strip()
+    query_lower = query_clean.lower()
+    normalized = query_lower
+    replacements = {}
+
+    db = get_db()
+    buildings = db.execute("SELECT name, short_name FROM buildings").fetchall()
+    offices = db.execute("SELECT name FROM offices").fetchall()
+    spaces = db.execute("SELECT name, short_code FROM spaces").fetchall()
+    db.close()
+
+    for b in buildings:
+        candidates = [b["name"]] + ([b["short_name"]] if b["short_name"] else [])
+        # Try the longest candidate first so "mathematics department" wins over
+        # a shorter partial match if both happen to appear.
+        for candidate in sorted(candidates, key=len, reverse=True):
+            if candidate.lower() in normalized:
+                replacements["building"] = b["name"]  # always store the canonical full name
+                normalized = normalized.replace(candidate.lower(), "[building]")
+                break
+        if "building" in replacements:
+            break
+
+    for o in offices:
+        if o["name"].lower() in normalized:
+            replacements["office"] = o["name"]
+            normalized = normalized.replace(o["name"].lower(), "[office]")
+            break
+
+    for s in spaces:
+        candidates = [s["name"]] + ([s["short_code"]] if s["short_code"] else [])
+        for candidate in sorted(candidates, key=len, reverse=True):
+            if candidate.lower() in normalized:
+                replacements["space"] = s["name"]
+                normalized = normalized.replace(candidate.lower(), "[space]")
+                break
+        if "space" in replacements:
+            break
+
+    normalized = " ".join(normalized.split())
+    return normalized, replacements
+
+
+def get_cached_response(normalized_query, replacements, db):
+    """Check if this normalized query has been answered before. Returns None
+    (a cache miss) if the stored template needs a placeholder this query can't
+    fill — better to fall through to the next tier than show literal '{building}'."""
+    row = db.execute(
+        "SELECT id, response_template, hits, entity_type FROM query_responses WHERE normalized_query=?",
+        (normalized_query,)
+    ).fetchone()
+
+    if not row:
+        return None
+
+    final_response = row["response_template"]
+    matched_entity = None
+
+    for entity_type, entity_name in replacements.items():
+        placeholder = f"{{{entity_type}}}"
+        if placeholder.lower() in final_response.lower():
+            final_response = re.sub(re.escape(placeholder), entity_name, final_response, flags=re.IGNORECASE)
+            matched_entity = {"type": entity_type, "name": entity_name}
+
+    # Safety net: never hand back text with an unresolved {placeholder} in it.
+    if re.search(r'\{[a-z_]+\}', final_response, re.IGNORECASE):
+        return None
+
+    db.execute(
+        "UPDATE query_responses SET hits=hits+1, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (row["id"],)
+    )
+    db.commit()
+
+    return final_response, matched_entity
+
+
+def store_response(normalized_query, response_text, entity_type, db, extracted_entity=None):
+    """Store an LLM response as a reusable template (only fires the first time
+    a given normalized query is seen — existing templates are never overwritten
+    here; use the CLI's `edit` command for that).
+
+    Deliberately does NOT store anything when extracted_entity is empty: if
+    normalize_query() couldn't recognize the entity in the QUERY, it will fail
+    to recognize it again on every future lookup too, which would leave any
+    {placeholder} we insert permanently unfillable. Skipping the store in that
+    case means we just re-ask the LLM next time instead of ever serving broken
+    text — get_cached_response()'s own guard would also catch this, but it's
+    cheaper to never write the bad row in the first place."""
+    if not extracted_entity:
+        return
+
+    try:
+        template = response_text
+
+        # Strip anything weather-shaped before storing — weather changes, the
+        # cached template shouldn't freeze a snapshot of today's forecast.
+        weather_patterns = [
+            r"(?i)it'?s currently.*?out there\.?",
+            r"(?i)weather.*?(?=\.|$)",
+            r"(?i)it[\'s]* (?:raining|sunny|cloudy|cold|hot).*?(?=\.|$)",
+            r"(?i)bring an umbrella.*?(?=\.|$)",
+        ]
+        for pattern in weather_patterns:
+            template = re.sub(pattern, "", template).strip()
+
+        for key, value in extracted_entity.items():
+            template = re.sub(re.escape(value), f"{{{key}}}", template, flags=re.IGNORECASE)
+
+        existing = db.execute(
+            "SELECT id FROM query_responses WHERE normalized_query=?",
+            (normalized_query,)
+        ).fetchone()
+        if existing:
+            return
+
+        db.execute("""
+            INSERT INTO query_responses
+            (normalized_query, response_template, entity_type, gemini_version, hits)
+            VALUES (?, ?, ?, ?, 1)
+        """, (normalized_query, template, entity_type, GEMINI_MODEL))
+        db.commit()
+    except Exception as e:
+        print(f"Error storing response: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Rule-based chatbot — answers common intents straight from the live DB,
+# with zero LLM cost/latency and no staleness risk (always reads fresh).
+# ---------------------------------------------------------------------------
+class RuleBasedChatbot:
+    """Independent rule-based chatbot that generates responses from the database
+    without calling Gemini or Groq at all."""
+
+    def __init__(self):
+        self.patterns = {
+            'where_is': [r'where\s+(?:is|are)\s+(?:the\s+)?(.+?)(?:\?|$)', r'find\s+(?:the\s+)?(.+?)(?:\?|$)'],
+            'how_to_get': [r'how\s+(?:do\s+)?(?:i\s+)?get\s+to\s+(?:the\s+)?(.+?)(?:\?|$)', r'directions?\s+to\s+(?:the\s+)?(.+?)(?:\?|$)'],
+            'what_is': [r'what\s+(?:is|are)\s+(?:in|at)\s+(?:the\s+)?(.+?)(?:\?|$)', r'what\'?s\s+(?:in|at)\s+(?:the\s+)?(.+?)(?:\?|$)'],
+            'when': [r'when\s+(?:is|are)\s+(?:my\s+)?(.+?)(?:\?|$)'],
+            'contact': [r'(?:contact|phone|call)\s+(?:for\s+)?(.+?)(?:\?|$)'],
+        }
+
+    def classify_intent(self, query):
+        q = re.sub(r'[?!.,;]', '', query).lower().strip()
+        for intent, patterns in self.patterns.items():
+            for pattern in patterns:
+                match = re.search(pattern, q, re.IGNORECASE)
+                if match:
+                    return intent, match.group(1).strip()
+        return None, None
+
+    def find_entity(self, entity_name, buildings, offices, spaces):
+        entity_lower = entity_name.lower()
+
+        for b in buildings:
+            if b['name'].lower() == entity_lower or (b.get('short_name') and b['short_name'].lower() == entity_lower):
+                return 'building', b
+
+        for s in spaces:
+            if s['name'].lower() == entity_lower or (s.get('short_code') and s['short_code'].lower() == entity_lower):
+                return 'space', s
+
+        for o in offices:
+            if o['name'].lower() == entity_lower:
+                return 'office', o
+
+        return None, None
+
+    def generate_response_where_is(self, entity, entity_type, db):
+        if entity_type == 'building':
+            b = entity
+            parts = []
+
+            if b.get('description'):
+                desc = b['description'].strip().rstrip('.')
+                first = desc[0].lower() if desc[0].isupper() and not desc.split(' ')[0].isupper() else desc[0]
+                parts.append(f"{b['name']} is {first}{desc[1:]}")
+            else:
+                category_labels = {
+                    'academic': 'academic building', 'faculty': 'faculty building',
+                    'administrative': 'administrative building', 'department': 'department building',
+                    'facility': 'campus facility', 'building': 'building',
+                }
+                category_label = category_labels.get((b.get('category') or 'building').lower(), 'building')
+                article = 'an' if category_label[:1] in 'aeiou' else 'a'
+                parts.append(f"{b['name']} is {article} {category_label} on campus")
+
+            nearby = get_nearby_buildings(b, db, max_distance=150, limit=2)
+            if nearby:
+                bits = [f"{n['direction']} of {n['name']}" for n in nearby]
+                parts.append(f"right {' and '.join(bits)}")
+
+            resp = ". ".join(parts) + "."
+
+            offices = get_building_offices(b['id'], db)
+            if offices:
+                contact_bits = [f"{o['name']} ({o['contact']})" for o in offices[:2]]
+                resp += f" You can reach {', '.join(contact_bits)} here."
+
+            resp += " Tap Get Directions and I'll guide you there."
+            return resp, b
+
+        elif entity_type == 'space':
+            s = entity
+            resp = f"{s['name']} is a {s.get('space_type', 'space').replace('_', ' ')} in "
+            resp += s.get('building_name', 'campus') or 'campus'
+            if s.get('floor') is not None and s.get('floor') != 0:
+                resp += f", floor {s['floor']}"
+            resp += "."
+
+            if s.get('capacity'):
+                resp += f" It seats about {s['capacity']} people."
+
+            if s.get('building_id'):
+                offices = get_building_offices(s['building_id'], db)
+                if offices:
+                    resp += f" For access, you can contact {offices[0]['name']} ({offices[0]['contact']})."
+
+            resp += " Tap Get Directions and I'll guide you there."
+            return resp, entity
+
+        elif entity_type == 'office':
+            o = entity
+            resp = f"{o['name']} is in {o.get('building_name', 'campus')}"
+            if o.get('floor') is not None and o.get('floor') != 0:
+                resp += f" on floor {o['floor']}"
+            resp += "."
+            if o.get('department'):
+                resp += f" It's part of the {o['department']} department."
+            if o.get('contact'):
+                resp += f" You can reach them at {o['contact']}."
+            resp += " Tap Get Directions and I'll guide you there."
+            return resp, entity
+
+    def generate_response_how_to_get(self, entity, entity_type, db):
+        if entity_type == 'building':
+            b = entity
+            resp = f"To get to {b['name']}, use the map's directions feature. "
+            if b.get('description'):
+                resp += f"It's {b['description'].lower()}. "
+            resp += "The map will show you the quickest walking route from your current location."
+            return resp, b
+        elif entity_type in ['space', 'office']:
+            resp = f"Use the map directions feature to navigate to {entity['name']}. "
+            resp += "It will show you the best route based on your current location."
+            return resp, entity
+
+    def generate_response_what_is(self, entity, entity_type, db):
+        if entity_type == 'building':
+            b = entity
+            resp = f"{b['name']} contains "
+
+            spaces = db.execute("SELECT name, space_type FROM spaces WHERE building_id=? LIMIT 3", (b['id'],)).fetchall()
+            offices = db.execute("SELECT name, department FROM offices WHERE building_id=? LIMIT 2", (b['id'],)).fetchall()
+
+            if spaces or offices:
+                items = [f"{s['name']} ({s['space_type']})" for s in spaces]
+                items += [f"{o['name']} ({o['department']})" for o in offices]
+                resp += ", ".join(items[:5])
+                if len(spaces) + len(offices) > 5:
+                    resp += ", and more."
+            else:
+                resp += "various facilities and spaces."
+
+            return resp, b
+        else:
+            return f"I can provide more information about {entity['name']} if you'd like.", entity
+
+    def answer(self, query, db):
+        """Returns (response, matched_building, needs_llm_fallback)."""
+        intent, entity_name = self.classify_intent(query)
+        if not intent or not entity_name:
+            return None, None, True
+
+        buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
+        offices = [dict(o) for o in db.execute(
+            "SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id"
+        ).fetchall()]
+        spaces = [dict(s) for s in db.execute(
+            "SELECT s.*, b.name as building_name FROM spaces s LEFT JOIN buildings b ON s.building_id=b.id"
+        ).fetchall()]
+
+        entity_type, entity = self.find_entity(entity_name, buildings, offices, spaces)
+        if not entity:
+            return None, None, True
+
+        response = None
+        if intent == 'where_is':
+            response, entity = self.generate_response_where_is(entity, entity_type, db)
+        elif intent == 'how_to_get':
+            response, entity = self.generate_response_how_to_get(entity, entity_type, db)
+        elif intent == 'what_is':
+            response, entity = self.generate_response_what_is(entity, entity_type, db)
+        elif intent == 'when':
+            return None, None, True  # timetable query — needs the LLM tier
+        elif intent == 'contact':
+            if entity_type == 'office' and entity.get('contact'):
+                response = f"You can reach {entity['name']} at {entity['contact']}."
+            else:
+                return None, None, True
+
+        if response and not response.endswith(('?', '.')):
+            response += '.'
+
+        if entity_type == 'building':
+            resolved_building = entity
+        elif entity and entity.get('building_id'):
+            row = db.execute("SELECT * FROM buildings WHERE id=?", (entity['building_id'],)).fetchone()
+            resolved_building = dict(row) if row else None
+        else:
+            resolved_building = None
+
+        return response, resolved_building, False
+
+
+# ---------------------------------------------------------------------------
+# Deterministic request router — handles simple navigation/location intents
+# with plain regex + DB lookups, before ever reaching for an LLM.
+# ---------------------------------------------------------------------------
+class RequestRouter:
+    def classify(self, query):
+        q = (query or "").strip()
+        if not q:
+            return {"intent": "general", "confidence": 0.0}
+
+        lower = q.lower()
+        if re.search(r"\b(from|between|to|get to|directions?)\b", lower) and re.search(r"\b(building|library|faculty|office|lab|hall|hostel)\b", lower):
+            origin = self._extract_origin(q)
+            destination = self._extract_destination(q)
+            if origin or destination:
+                return {"intent": "navigation", "origin": origin or "current location", "destination": destination or "destination", "confidence": 0.9}
+
+        if re.search(r"\b(where\s+(is|are)|find\s+(the\s+)?(location|building|office|lab|library|hall))\b", lower):
+            location = self._extract_location(q)
+            return {"intent": "location_lookup", "place": location or q, "confidence": 0.8}
+
+        if re.search(r"\b(what\s+(is|are)|who\s+is|when\s+(is|are)|contact|phone|call|schedule)\b", lower):
+            return {"intent": "faq", "query": q, "confidence": 0.7}
+
+        return {"intent": "general", "query": q, "confidence": 0.5}
+
+    def _extract_origin(self, query):
+        match = re.search(r"from\s+(?:the\s+)?(.+?)(?:\s+to\s+|\?|$)", query, re.IGNORECASE)
+        return match.group(1).strip() if match else None
+
+    def _extract_destination(self, query):
+        match = re.search(r"to\s+(?:the\s+)?(.+?)(?:\?|$)", query, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+        match = re.search(r"get\s+(?:to|there)\s+(?:the\s+)?(.+?)(?:\?|$)", query, re.IGNORECASE)
+        return match.group(1).strip() if match else None
+
+    def _extract_location(self, query):
+        match = re.search(r"(?:where\s+(?:is|are)|find\s+(?:the\s+)?)((?:.+?))(?:\?|$)", query, re.IGNORECASE)
+        return match.group(1).strip() if match else query.strip()
+
+
+def get_location_lookup(db, place):
+    place_clean = (place or "").strip()
+    if not place_clean:
+        return None
+    place_lower = place_clean.lower()
+    building = db.execute("SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=? LIMIT 1", (place_lower, place_lower)).fetchone()
+    if building:
+        return {"kind": "building", "entity": dict(building)}
+    space = db.execute("SELECT s.*, b.name as building_name FROM spaces s JOIN buildings b ON b.id=s.building_id WHERE LOWER(s.name)=? OR LOWER(s.short_code)=? LIMIT 1", (place_lower, place_lower)).fetchone()
+    if space:
+        return {"kind": "space", "entity": dict(space)}
+    office = db.execute("SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id WHERE LOWER(o.name)=? LIMIT 1", (place_lower,)).fetchone()
+    if office:
+        return {"kind": "office", "entity": dict(office)}
+    return None
+
+
+def get_directions(origin, destination, db=None):
+    db = db or get_db()
+    origin_name = (origin or "").strip().lower()
+    destination_name = (destination or "").strip().lower()
+    origin_row = db.execute("SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=? LIMIT 1", (origin_name, origin_name)).fetchone()
+    dest_row = db.execute("SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=? LIMIT 1", (destination_name, destination_name)).fetchone()
+    if not origin_row or not dest_row:
+        return None
+    result = astar(db, origin_row["id"], dest_row["id"])
+    if result:
+        return {
+            "origin": dict(origin_row), "destination": dict(dest_row), "path": result,
+            "method": "astar",
+            "instruction": f"Walk from {origin_row['name']} to {dest_row['name']} via the highlighted route.",
+        }
+    distance_m = round(haversine_distance(origin_row['latitude'], origin_row['longitude'], dest_row['latitude'], dest_row['longitude']))
+    return {
+        "origin": dict(origin_row), "destination": dict(dest_row),
+        "path": {"waypoints": [], "distance_meters": distance_m, "walk_minutes": max(1, round(distance_m / 80))},
+        "method": "straight_line",
+        "instruction": f"Head from {origin_row['name']} to {dest_row['name']}. Approximate walking distance is {distance_m}m.",
+    }
+
+
+def find_route(origin, destination, db=None):
+    return get_directions(origin, destination, db=db)
+
+
+def build_route_response(route):
+    if not route:
+        return "I couldn't find that route from the campus map."
+    path = route.get("path") or {}
+    dist = path.get("distance_meters") or 0
+    minutes = path.get("walk_minutes") or max(1, round(dist / 80))
+    return f"From {route['origin']['name']} to {route['destination']['name']}: {route['instruction']} Approximate route length: {dist}m, about {minutes} minutes on foot."
+
+
+# ---------------------------------------------------------------------------
+# Central chat pipeline: cache -> rule-based -> deterministic router -> LLM -> offline
+# ---------------------------------------------------------------------------
+# NEW (restored): the thumbs up/down buttons in the chat POST here. This route
+# existed in the playground copy but was left out of the merge, so ratings were
+# silently 404ing and never reached the query_feedback table.
+@app.route("/api/chat/feedback", methods=["POST"])
+def submit_feedback():
+    """Stores a person's 👍/👎 rating of a chat reply."""
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        db.execute(
+            "INSERT INTO query_feedback (query, response, user_rating, was_helpful) VALUES (?, ?, ?, ?)",
+            (data.get("query"), data.get("response"), data.get("rating"), data.get("was_helpful")),
+        )
+        db.commit()
+        return jsonify({"feedback_recorded": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    finally:
+        db.close()
+
+
+def process_chat_request(query, history=None, lat=None, lng=None, weather=None, db=None):
+    db_provided = db is not None
+    db = db or get_db()
+    history = history or []
+    normalized_query, replacements = normalize_query(query)
+
+    response_text = None
+    method = None
+    matched_building = None
+    skip_enrich = False  # LLM responses already have weather baked in via the system prompt
+    # NEW: set to a day_of_week index when this reply is a day plan that has a
+    # real walking route, so the frontend can show the same "Plan My Day" button
+    # it already shows after a timetable upload. None = no button.
+    plan_button_day = None
+
+    try:
+        # 0) NEW: lets someone type their courses straight into chat instead of
+        # using the separate timetable upload form, e.g.
+        #   "Monday CMP 441 – TLT A CMP 411 – FSCLR1 CMP 491 – TLT 2B"
+        # then either in the same message or a later one, "plan my day".
+        # This runs BEFORE the cache/rule-based/router/LLM tiers below because
+        # it has a side effect (saving to the timetables table) rather than
+        # just answering a question, and because a cheap regex check here is
+        # far cheaper than sending it to an LLM that has no way to save
+        # anything anyway.
+        session_id = get_session_id()
+        query_has_timetable = looks_like_inline_timetable(query)
+        query_wants_plan = wants_plan_my_day(query)
+
+        # Where does the timetable text actually live? Either right here in
+        # the current message, or — if the person already pasted it earlier
+        # and is now just saying "plan my day" — in the recent chat history.
+        timetable_text_to_parse = query if query_has_timetable else None
+        if timetable_text_to_parse is None and query_wants_plan:
+            for past_msg in reversed(history):
+                if past_msg.get("role") == "user" and looks_like_inline_timetable(past_msg.get("text", "")):
+                    timetable_text_to_parse = past_msg.get("text", "")
+                    break
+
+        if timetable_text_to_parse:
+            # Reuses the SAME Gemini -> Groq fallback chain already built for
+            # /api/timetable/upload — no new parsing logic needed here.
+            schedule = parse_timetable_text(timetable_text_to_parse, get_venue_hints(db))  # CHANGED: passes known venues
+
+            if schedule and schedule.get("courses"):
+                # NEW: chat listings usually have no times — assume back-to-back
+                # slots in the order typed instead of rejecting every course.
+                schedule, times_assumed = fill_missing_times(schedule)
+
+                # "days_only": don't wipe a full week someone already
+                # uploaded earlier just because they mentioned one day in chat.
+                inserted_count, skipped = store_parsed_schedule(
+                    schedule, session_id, db, clear_mode="days_only"
+                )
+
+                days_seen = {
+                    DAYS_MAP[(c.get("day") or "").strip().lower()]
+                    for c in schedule["courses"]
+                    if (c.get("day") or "").strip().lower() in DAYS_MAP
+                }
+                plan_day = next(iter(days_seen)) if len(days_seen) == 1 else datetime.now().weekday()
+
+                if inserted_count == 0:
+                    # Times are no longer required (see fill_missing_times), so the
+                    # remaining reasons a course gets rejected are a missing/unclear
+                    # day or course code. Commas between entries help the parser
+                    # split them cleanly, so the example uses them.
+                    response_text = ("I couldn't make sense of those courses. Try putting the day first "
+                                      "and separating each class with a comma, like: "
+                                      "Monday: CMP 441 - TLT A, CMP 411 - FSCLR1, CMP 491 - TLT 2B")
+                    method = "inline_timetable_parse_failed"
+                elif query_wants_plan:
+                    # They gave us data AND asked for the plan in the same go
+                    # (or this message's data is what "plan my day" referred to).
+                    plan = build_day_plan(session_id, plan_day, db)
+                    response_text = format_day_plan_as_chat_reply(plan, safe_day_name(plan_day), times_assumed)
+                    method = "inline_timetable_plan"
+                    if plan.get("route"):
+                        # CHANGED: a real route exists, so offer the Plan My Day button
+                        # (which sends people to the map with ALL stops highlighted)
+                        # instead of a View-on-Map button for just the first building.
+                        plan_button_day = plan_day
+                    else:
+                        # Nothing to route (e.g. every class in one building): fall back
+                        # to pointing at the first stop's building, as before.
+                        stops = plan.get("stops") or []
+                        if stops and stops[0].get("building_id"):
+                            row = db.execute("SELECT * FROM buildings WHERE id=?", (stops[0]["building_id"],)).fetchone()
+                            matched_building = dict(row) if row else None
+                else:
+                    # Just saved for now — they haven't asked to plan yet.
+                    day_label = DAY_NAMES[next(iter(days_seen))] if len(days_seen) == 1 else "your"
+                    response_text = (f"Got it — I've saved {inserted_count} course(s) for {day_label}. "
+                                      + ("No times given, so I'll assume back-to-back classes in the order you listed. "
+                                         if times_assumed else "")
+                                      + "Just say \"plan my day\" whenever you want the walking route.")
+                    method = "inline_timetable_saved"
+                skip_enrich = True  # this reply is already fully self-contained
+            elif query_has_timetable:
+                # Only apologize about parsing when THIS message was the one
+                # that looked like a timetable. If we were instead scanning
+                # history and found nothing usable, stay quiet here and let
+                # the "no inline data anywhere" branch below handle it.
+                response_text = ("I couldn't read that as a timetable — Gemini and Groq were both "
+                                  "unable to parse it. Try the Upload timetable button in the chat box instead.")
+                method = "inline_timetable_parse_failed"
+                skip_enrich = True
+
+        elif query_wants_plan:
+            # "plan my day" with no timetable text anywhere in sight — fall
+            # back to building the plan from whatever's ALREADY stored, which
+            # makes this an alias for the existing "Plan My Day" button.
+            named_day = extract_named_day(query)
+            plan_day = named_day if named_day is not None else datetime.now().weekday()
+            plan = build_day_plan(session_id, plan_day, db)
+
+            if plan.get("message") == "No classes found for that day.":
+                response_text = (f"You don't have any classes on file for {safe_day_name(plan_day)} yet. "
+                                  "You can use the Upload timetable button in the chat box, or just type your classes here "
+                                  "like \"Monday CMP 441 - TLT A\" and I'll use those.")
+            else:
+                response_text = format_day_plan_as_chat_reply(plan, safe_day_name(plan_day))
+                if plan.get("route"):
+                    plan_button_day = plan_day  # same rule as above: real route -> Plan My Day button
+                else:
+                    stops = plan.get("stops") or []
+                    if stops and stops[0].get("building_id"):
+                        row = db.execute("SELECT * FROM buildings WHERE id=?", (stops[0]["building_id"],)).fetchone()
+                        matched_building = dict(row) if row else None
+            method = "plan_my_day_from_stored_data"
+            skip_enrich = True
+
+        # 1) Cached template — instant, free, and never stale on the dynamic bits
+        if response_text is None:
+            cached_result = get_cached_response(normalized_query, replacements, db)
+            if cached_result:
+                response_text, matched_entity = cached_result
+                method = "database_template"
+                if matched_entity:
+                    matched_building = resolve_building_for_entity(matched_entity["name"], db)
+
+        # 2) Rule-based — reads the live DB directly, zero LLM cost
+        if response_text is None:
+            try:
+                rule_bot = RuleBasedChatbot()
+                rule_response, rule_building, needs_llm = rule_bot.answer(query, db)
+                if rule_response and not needs_llm:
+                    response_text = substitute_placeholders(rule_response, replacements, db)
+                    method = "rule_based"
+                    matched_building = rule_building
+            except Exception as rule_err:
+                print(f"Rule-based chatbot error: {rule_err}")
+
+        # 3) Deterministic router — plain regex intent classification, no LLM
+        if response_text is None:
+            router = RequestRouter()
+            intent_data = router.classify(query)
+            intent = intent_data.get("intent")
+
+            if intent == "navigation":
+                route = find_route(intent_data.get("origin"), intent_data.get("destination"), db)
+                if route:
+                    response_text = build_route_response(route)
+                    method = "deterministic_navigation"
+                    matched_building = route["destination"]
+            elif intent == "location_lookup":
+                lookup = get_location_lookup(db, intent_data.get("place"))
+                if lookup:
+                    entity = lookup.get("entity") or {}
+                    kind = lookup.get("kind")
+                    if kind == "building":
+                        response_text = f"{entity.get('name')} is a {entity.get('category', 'campus building')} on campus."
+                        matched_building = entity
+                    else:
+                        response_text = f"{entity.get('name')} is in {entity.get('building_name', 'campus')}."
+                        building_row = db.execute("SELECT * FROM buildings WHERE id=?", (entity.get('building_id'),)).fetchone()
+                        matched_building = dict(building_row) if building_row else None
+                    method = "deterministic_location_lookup"
+
+        # 4) LLM tier — Gemini, then Groq, using the existing get_ai_response()
+        if response_text is None:
+            context_text = get_cached_context()
+            system_prompt = f"""You are the MOAUM Navigator assistant for Moses Orshio Adasu University (MOAUM), Makurdi, Benue State, Nigeria.
+You help students, staff and visitors find buildings, offices, spaces and walking routes on campus.
+
+You are a friendly campus assistant.
+
+Rules:
+- Respond like a helpful student, not a formal document.
+- Use contractions (it's, here's, you'll).
+- Keep responses under 80 words unless more detail is requested.
+- Avoid bullet points unless listing multiple items.
+- Don't repeat database field names like "Department:" or "Contact Number:".
+- Sound conversational and natural.
+- If giving a phone number, suggest calling ahead if appropriate.
+- If information might change, mention that politely.
+- You have access to weather forecasts mention them in the reply if asked or temperature is above average.
+- prompt users to use get directions feature on the map if they ask how to get somewhere.
+-IMPORTANT — venues are often abbreviated (e.g. "MCLT", "TLT A", "AUD I", "CHM LT").
+If the document includes a legend or key explaining these abbreviations (often near
+the end, e.g. "MCLT - Mathematics/Computer Science Lecture Theatre"), use it to
+expand each venue into its full name in the "venue" field. If a time slot contains
+multiple courses for different levels, extract each as a separate entry.
+-In timetables, venues and courses are usually always in one cell, separated by a dash "-" or an em-dash "—" (e.g., CMP 468 - MCLT) MCLT  is the venue and CMP 468 is the course code (remember this for parsing and day planning)
+{context_text}
+"""
+            if lat is not None and lng is not None:
+                system_prompt += f"\n\nUSER'S CURRENT LOCATION: latitude {lat}, longitude {lng}. Use these exact coordinates when calling find_nearby_spaces if the user asks what's near them."
+            if weather:
+                system_prompt += f"\n\nCURRENT WEATHER IN MAKURDI: {weather}"
+
+            llm_text, provider = get_ai_response(system_prompt, history, query)
+
+            if llm_text is not None:
+                response_text = llm_text
+                method = f"{provider}_api"
+                skip_enrich = True  # weather/location context was already given to the LLM directly
+                matched_building = find_building_for_response(response_text, query, replacements, db)
+
+                entity_type = list(replacements.keys())[0] if replacements else "general"
+                store_response(normalized_query, response_text, entity_type, db, replacements)
+
+        # 5) Offline — keyword fallback, only reached if cache/rules/router/LLM all miss
+        if response_text is None:
+            buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
+            offices = [dict(o) for o in db.execute("SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id").fetchall()]
+            spaces = [dict(s) for s in db.execute("SELECT s.*, b.name as building_name FROM spaces s LEFT JOIN buildings b ON s.building_id=b.id").fetchall()]
+
+            fallback_response, building_ids = fallback_chatbot(query, buildings, offices, spaces)
+            matched_building = next((b for b in buildings if b["id"] in building_ids), None) if building_ids else None
+            response_text = fallback_response + " *(Offline mode — AI temporarily unavailable)*"
+            method = "offline_fallback"
+            skip_enrich = True
+
+        final_response = response_text if skip_enrich else enrich_with_dynamic_info(response_text, matched_building, lat, lng, weather)
+
+        return {
+            "response": final_response,
+            "method": method,
+            "matched_building": matched_building,
+            "redirect": matched_building is not None,
+            "map_url": url_for("map_view", highlight=matched_building["id"]) if matched_building else None,
+            "provider": method,
+            # NEW: day index (0=Mon..5=Sat) when the frontend should show a "Plan My Day"
+            # button for this reply, otherwise null.
+            "plan_day": plan_button_day,
+        }
+    finally:
+        if not db_provided:
+            db.close()
+
+
+# NEW: shared matching helper for fallback_chatbot(), reusing the same
+# normalize_venue_key() already proven for venue parsing. Fixes two bugs at
+# once that the old per-loop checks (`b["name"].lower() in q or (b.get(...)
+# or "").lower() in q`) both had:
+#   1. A blank optional field (short_name, department) collapsed to "", and
+#      "" is a substring of EVERY string in Python -- so any building/office
+#      with that field unset matched every single query, flooding results
+#      with irrelevant entries.
+#   2. The check only tested "is the stored name inside the query", which
+#      only works for long queries typing the full name. A short query like
+#      "library" is never a substring of a longer stored name like "MOAUM
+#      Central Library", so the real match never fired at all.
+# min_len guards against a 1-2 character normalized field matching broadly,
+# and also means an empty field (normalized to "") can never match anything.
+def _fallback_text_matches(candidate, query_key, min_len=3):
+    key = normalize_venue_key(candidate)
+    if not key or len(key) < min_len:
+        return False
+    return key in query_key or query_key in key
+
+
 def fallback_chatbot(query, buildings, offices, spaces):
     """
     Keyword-based fallback when Gemini is unavailable.
     Handles the most common query types.
     """
     q = query.lower()
+    q_key = normalize_venue_key(query)  # NEW: normalized once, reused by all three loops below
     results = []
     
     # Building lookup
     for b in buildings:
-        if b["name"].lower() in q or (b.get("short_name") or "").lower() in q:
+        if _fallback_text_matches(b["name"], q_key) or _fallback_text_matches(b.get("short_name"), q_key):
             results.append({
                 "type": "building",
                 "name": b["name"],
@@ -705,7 +2041,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
     
     # Office lookup
     for o in offices:
-        if o["name"].lower() in q or (o.get("department") or "").lower() in q:
+        if _fallback_text_matches(o["name"], q_key) or _fallback_text_matches(o.get("department"), q_key):
             results.append({
                 "type": "office",
                 "name": o["name"],
@@ -718,7 +2054,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
     
     # Space lookup
     for s in spaces:
-        if s["name"].lower() in q or s["space_type"].replace("_", " ") in q:
+        if _fallback_text_matches(s["name"], q_key) or _fallback_text_matches(s["space_type"].replace("_", " "), q_key):
             results.append({
                 "type": "space",
                 "name": s["name"],
@@ -741,7 +2077,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
             if halls:
                 names = ", ".join(f"{h['name']} in {h.get('building_name','')}" for h in halls)
                 return f"Here are some study/lecture spaces on campus: {names}. Use the map to find them.", [h.get("building_id") for h in halls]
-        return "I couldn't find specific information for that query. Try searching by building name or department, or check the map directly.", []
+        return "I couldn't find specific information for that. Try searching using only the building name, or check the map directly.", []
     
     # Build response from results
     if len(results) == 1:
@@ -788,10 +2124,8 @@ def admin_login():
         return redirect(url_for('admin'))
     error = None
     if request.method == "POST":
-        if not check_rate_limit("auth"):
-            return render_template("admin_login.html", error="Too many login attempts. Please try again later."), 429
         password = request.form.get("password", "")
-        if ADMIN_PASSWORD and secrets.compare_digest(password, ADMIN_PASSWORD):
+        if password == ADMIN_PASSWORD:
             session['admin_authenticated'] = True
             return redirect(url_for('admin'))
         error = "Incorrect password. Please try again."
@@ -1003,6 +2337,137 @@ def multistop_route():
     db.close()
     return jsonify(result)
 
+# CHANGED: the body of plan_my_day() below used to contain all of this logic
+# directly. It's now pulled into this standalone function so the inline
+# chat-timetable feature (in process_chat_request, further up the file) can
+# build the exact same day-plan without duplicating ~100 lines of route code,
+# and without needing an HTTP request/response cycle to get there.
+def build_day_plan(session_id, day, db):
+    """
+    Returns the same dict shape the /api/routes/plan-day endpoint returns:
+    {day, stops, skipped, route, nearby_per_stop, breaks, total_steps,
+     total_calories, message (only set when there's nothing to route)}.
+    Does NOT close `db` — that's the caller's responsibility, same as before.
+    """
+    classes = db.execute("""
+        SELECT * FROM timetables
+        WHERE session_id = ? AND day_of_week = ?
+        ORDER BY start_time
+    """, (session_id, day)).fetchall()
+
+    if not classes:
+        return {
+            "day": day, "stops": [], "skipped": [], "route": None,
+            "nearby_per_stop": [], "breaks": [],
+            "total_steps": 0, "total_calories": 0,
+            "message": "No classes found for that day."
+        }
+
+    resolved_classes = []
+    stop_ids = []
+    skipped = []
+
+    for c in classes:
+        c = dict(c)
+        building_id = c["building_id"]
+
+        # NEW: rows saved earlier with no matched building get another try
+        # every time a plan is built. This rescues data stored before the
+        # matcher improved, and picks up venues an admin has added since.
+        if building_id is None and c.get("venue"):
+            retry_id = get_building_id_from_venue(c["venue"], db)
+            if retry_id is not None:
+                db.execute("UPDATE timetables SET building_id=? WHERE id=?", (retry_id, c["id"]))
+                db.commit()
+                c["building_id"] = building_id = retry_id
+
+        if building_id is None:
+            skipped.append({"course_code": c["course_code"], "venue": c.get("venue", "")})
+            continue
+
+        resolved_classes.append(c)
+        if not stop_ids or stop_ids[-1] != building_id:
+            stop_ids.append(building_id)
+
+    distinct_buildings = len(set(stop_ids))
+
+    if len(stop_ids) < 2:
+        if not resolved_classes:
+            # CHANGED: say WHICH venues failed, so it's clear what to fix
+            # instead of a generic "couldn't match" with no detail.
+            unmatched = sorted({sk["venue"] for sk in skipped if sk.get("venue")})
+            listed = f" ({', '.join(unmatched)})" if unmatched else ""
+            message = f"Couldn't match those venues{listed} to a known location. An admin may need to add them."
+        elif distinct_buildings <= 1 and len(resolved_classes) == 1:
+            message = "Just one class that day — nothing to build a route for."
+        elif distinct_buildings <= 1:
+            b = db.execute("SELECT name FROM buildings WHERE id=?", (stop_ids[0],)).fetchone()
+            building_name = b["name"] if b else "the same building"
+            message = f"All {len(resolved_classes)} of those classes are in {building_name} — no walking route needed."
+        else:
+            message = "Not enough distinct locations that day to build a route."
+
+        return {
+            "day": day, "stops": resolved_classes, "skipped": skipped, "route": None,
+            "nearby_per_stop": [], "breaks": [],
+            "total_steps": 0, "total_calories": 0,
+            "message": message
+        }
+
+    route = chain_stops(db, stop_ids)
+
+    nearby_per_stop = []
+    nearby_by_building = {}
+    for bid in stop_ids:
+        b = db.execute("SELECT * FROM buildings WHERE id=?", (bid,)).fetchone()
+        if not b:
+            continue
+        facilities = find_nearby_spaces(db, b["latitude"], b["longitude"], radius=300)
+        entry = {"building_id": bid, "building_name": b["name"], "facilities": facilities}
+        nearby_per_stop.append(entry)
+        nearby_by_building[bid] = entry
+
+    # ── Break detection: gaps of 60+ minutes between consecutive stops ──
+    breaks = []
+    for i in range(len(resolved_classes) - 1):
+        current = resolved_classes[i]
+        nxt = resolved_classes[i + 1]
+        try:
+            curr_end = datetime.strptime(current["end_time"], "%H:%M")
+            next_start = datetime.strptime(nxt["start_time"], "%H:%M")
+            gap_minutes = int((next_start - curr_end).total_seconds() / 60)
+        except (ValueError, TypeError):
+            continue
+
+        if gap_minutes >= 60:
+            nearby_entry = nearby_by_building.get(current["building_id"])
+            nearest_facility = None
+            if nearby_entry and nearby_entry["facilities"]:
+                nearest_facility = nearby_entry["facilities"][0]
+
+            breaks.append({
+                "after_course": current["course_code"],
+                "gap_minutes": gap_minutes,
+                "building_id": current["building_id"],
+                "building_name": nearby_entry["building_name"] if nearby_entry else None,
+                "nearest_facility": nearest_facility
+            })
+
+    total_steps = round(route["total_distance_meters"] / 0.762)
+    total_calories = round(total_steps * 0.04)
+
+    return {
+        "day": day,
+        "stops": resolved_classes,
+        "skipped": skipped,
+        "route": route,
+        "nearby_per_stop": nearby_per_stop,
+        "breaks": breaks,
+        "total_steps": total_steps,
+        "total_calories": total_calories
+    }
+
+
 @app.route("/api/routes/plan-day", methods=["GET"])
 def plan_my_day():
     session_id = get_session_id()
@@ -1012,113 +2477,10 @@ def plan_my_day():
 
     db = get_db()
     try:
-        classes = db.execute("""
-            SELECT * FROM timetables
-            WHERE session_id = ? AND day_of_week = ?
-            ORDER BY start_time
-        """, (session_id, day)).fetchall()
-
-        if not classes:
-            db.close()
-            return jsonify({
-                "day": day, "stops": [], "skipped": [], "route": None,
-                "nearby_per_stop": [], "breaks": [],
-                "total_steps": 0, "total_calories": 0,
-                "message": "No classes found for that day."
-            })
-
-        resolved_classes = []
-        stop_ids = []
-        skipped = []
-
-        for c in classes:
-            c = dict(c)
-            building_id = c["building_id"]
-
-            if building_id is None:
-                skipped.append({"course_code": c["course_code"], "venue": c.get("venue", "")})
-                continue
-
-            resolved_classes.append(c)
-            if not stop_ids or stop_ids[-1] != building_id:
-                stop_ids.append(building_id)
-
-        distinct_buildings = len(set(stop_ids))
-
-        if len(stop_ids) < 2:
-            if not resolved_classes:
-                message = "Couldn't match any of today's venues to a known location. An admin may need to add them."
-            elif distinct_buildings <= 1 and len(resolved_classes) == 1:
-                message = "Just one class today — nothing to build a route for."
-            elif distinct_buildings <= 1:
-                b = db.execute("SELECT name FROM buildings WHERE id=?", (stop_ids[0],)).fetchone()
-                building_name = b["name"] if b else "the same building"
-                message = f"All {len(resolved_classes)} of today's classes are in {building_name} — no walking route needed."
-            else:
-                message = "Not enough distinct locations today to build a route."
-
-            db.close()
-            return jsonify({
-                "day": day, "stops": resolved_classes, "skipped": skipped, "route": None,
-                "nearby_per_stop": [], "breaks": [],
-                "total_steps": 0, "total_calories": 0,
-                "message": message
-            })
-
-        route = chain_stops(db, stop_ids)
-
-        nearby_per_stop = []
-        nearby_by_building = {}
-        for bid in stop_ids:
-            b = db.execute("SELECT * FROM buildings WHERE id=?", (bid,)).fetchone()
-            if not b:
-                continue
-            facilities = find_nearby_spaces(db, b["latitude"], b["longitude"], radius=300)
-            entry = {"building_id": bid, "building_name": b["name"], "facilities": facilities}
-            nearby_per_stop.append(entry)
-            nearby_by_building[bid] = entry
-
-        # ── Break detection: gaps of 60+ minutes between consecutive stops ──
-        breaks = []
-        for i in range(len(resolved_classes) - 1):
-            current = resolved_classes[i]
-            nxt = resolved_classes[i + 1]
-            try:
-                curr_end = datetime.strptime(current["end_time"], "%H:%M")
-                next_start = datetime.strptime(nxt["start_time"], "%H:%M")
-                gap_minutes = int((next_start - curr_end).total_seconds() / 60)
-            except (ValueError, TypeError):
-                continue
-
-            if gap_minutes >= 60:
-                nearby_entry = nearby_by_building.get(current["building_id"])
-                nearest_facility = None
-                if nearby_entry and nearby_entry["facilities"]:
-                    nearest_facility = nearby_entry["facilities"][0]
-
-                breaks.append({
-                    "after_course": current["course_code"],
-                    "gap_minutes": gap_minutes,
-                    "building_id": current["building_id"],
-                    "building_name": nearby_entry["building_name"] if nearby_entry else None,
-                    "nearest_facility": nearest_facility
-                })
-
-        total_steps = round(route["total_distance_meters"] / 0.762)
-        total_calories = round(total_steps * 0.04)
-
+        # CHANGED: this route is now a thin wrapper around build_day_plan()
+        plan = build_day_plan(session_id, day, db)
         db.close()
-        return jsonify({
-            "day": day,
-            "stops": resolved_classes,
-            "skipped": skipped,
-            "route": route,
-            "nearby_per_stop": nearby_per_stop,
-            "breaks": breaks,
-            "total_steps": total_steps,
-            "total_calories": total_calories
-        })
-
+        return jsonify(plan)
     except Exception as e:
         db.close()
         print(f"Plan-day error: {e}")
@@ -1130,7 +2492,7 @@ def spaces_nearby_route():
     lng  = request.args.get("lng", type=float)
     type_filter = request.args.get("type", "")  # lecture_hall, lab, library etc
     
-    if lat is None or lng is None:
+    if not lat or not lng:
         return jsonify({"error": "lat and lng required"}), 400
     
     db = get_db()
@@ -1409,9 +2771,7 @@ def schedule():
 @app.route("/api/booking/auth", methods=["POST"])
 def booking_auth():
     data = request.get_json() or {}
-    if not check_rate_limit("auth"):
-        return jsonify({"success": False, "error": "Too many login attempts. Please try again later."}), 429
-    if BOOKING_PASSWORD and secrets.compare_digest(data.get("password", ""), BOOKING_PASSWORD):
+    if data.get("password", "") == BOOKING_PASSWORD:
         session['booking_authenticated'] = True
         return jsonify({"success": True})
     return jsonify({"success": False, "error": "Incorrect password"}), 401
@@ -1423,7 +2783,7 @@ def booking_status():
 @app.route("/api/bookings", methods=["POST"])
 @booking_required
 def add_bookings():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json()
 
     # Core fields that are always required
     required = ["date", "start_time", "end_time", "purpose", "booked_by", "contact"]
@@ -1442,27 +2802,7 @@ def add_bookings():
     end_time = data.get("end_time")
 
     try:
-        booking_date = datetime.strptime(date, "%Y-%m-%d").date()
-        start = datetime.strptime(start_time, "%H:%M")
-        end = datetime.strptime(end_time, "%H:%M")
-        if end <= start:
-            return jsonify({"error": "End time must be later than start time."}), 400
-        if booking_date < datetime.now().date():
-            return jsonify({"error": "Bookings cannot be made for a past date."}), 400
-        if len(str(data.get("purpose", ""))) > 200 or len(str(data.get("booked_by", ""))) > 120 or len(str(data.get("contact", ""))) > 80:
-            return jsonify({"error": "One or more booking fields are too long."}), 400
-        if not re.fullmatch(r"[+0-9 ()-]{7,30}", str(data.get("contact", ""))):
-            return jsonify({"error": "Enter a valid contact number."}), 400
-
         db = get_db()
-
-        if building_id:
-            valid_target = db.execute("SELECT 1 FROM buildings WHERE id=?", (building_id,)).fetchone()
-        else:
-            valid_target = db.execute("SELECT 1 FROM spaces WHERE id=?", (space_id,)).fetchone()
-        if not valid_target:
-            db.close()
-            return jsonify({"error": "The selected building or space does not exist."}), 400
 
         # ---- Conflict check ----
         # Two bookings overlap if: existing.start < new.end AND existing.end > new.start
@@ -1545,6 +2885,7 @@ def delete_booking(bid):
 
 # Get all nodes — used to render them on the admin map
 @app.route("/api/path/nodes", methods=["GET"])
+@admin_required
 def get_path_nodes():
     db = get_db()
     nodes = [dict(n) for n in db.execute("""
@@ -1812,5 +3153,4 @@ def ar_view():
 
 if __name__ == "__main__":
     init_db()
-    debug_mode = os.getenv("FLASK_DEBUG", "0").lower() in {"1", "true", "yes"}
-    app.run(debug=debug_mode, port=int(os.getenv("PORT", "5000")), host=os.getenv("HOST", "127.0.0.1"))
+    app.run(debug=True, port=5000, host="0.0.0.0")
