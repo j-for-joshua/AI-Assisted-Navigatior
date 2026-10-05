@@ -5,3 +5,4 @@ python-dotenv==1.2.2
 PyPDF2==3.0.1
 requests==2.34.2
 tqdm==4.67.3
+groq
