@@ -24,11 +24,20 @@ const FROM_LAT   = parseFloat(urlParams.get('fromlat'));
 const FROM_LNG   = parseFloat(urlParams.get('fromlng'));
 const hasFromLoc = !isNaN(FROM_LAT) && !isNaN(FROM_LNG);
 
-const STOPS_PARAM = urlParams.get('stops');
-const STOP_IDS = STOPS_PARAM
-  ? STOPS_PARAM.split(',').map(Number).filter(n => !isNaN(n))
-  : [];
+function parseIdList(value) {
+  return value
+    ? value.split(',').map(Number).filter(id => Number.isInteger(id) && id > 0)
+    : [];
+}
+
+const STOP_IDS = parseIdList(urlParams.get('stops'));
+const REST_ROUTE_IDS = parseIdList(urlParams.get('rest_route'));
+const REST_POINT_IDS = parseIdList(urlParams.get('rest_points'));
+const HAS_REST_ROUTE = REST_ROUTE_IDS.length >= 2 && REST_POINT_IDS.length > 0;
+const restPointToggle = document.getElementById('restPointToggle');
 let multiRoutePolylines = [];
+let restPointMarkers = [];
+let showingRestPoints = false;
 
 let map;
 let markersById      = {};
@@ -57,6 +66,18 @@ function initMap() {
   });
 
   BUILDINGS.forEach(b => addMarker(b, (HIGHLIGHT_ID && b.id === HIGHLIGHT_ID) || STOP_IDS.includes(b.id)));
+  if (HAS_REST_ROUTE) {
+    restPointToggle.hidden = false;
+    restPointToggle.disabled = true;
+    restPointToggle.textContent = 'Loading resting points...';
+    restPointToggle.addEventListener('click', () => {
+      const showRestPoints = !showingRestPoints;
+      drawMultiStopRoute(
+        showRestPoints ? REST_ROUTE_IDS : STOP_IDS,
+        showRestPoints
+      );
+    });
+  }
   if (HIGHLIGHT_ID && hasFromLoc) {
     const target = BUILDINGS.find(b => b.id === HIGHLIGHT_ID);
     if (target) {
@@ -78,12 +99,17 @@ function initMap() {
     }
   }
   if (STOP_IDS.length >= 2) {
-    setTimeout(() => drawMultiStopRoute(STOP_IDS), 400);
+    setTimeout(() => {
+      drawMultiStopRoute(
+        HAS_REST_ROUTE ? REST_ROUTE_IDS : STOP_IDS,
+        HAS_REST_ROUTE
+      );
+    }, 400);
   }
-  getUserLocation()
+  getUserLocation(STOP_IDS.length < 2);
 }
 
-function getUserLocation() {
+function getUserLocation(panToUser = true) {
   if (!navigator.geolocation) {
     alert('Geolocation is not supported by your browser.');
     return;
@@ -112,8 +138,10 @@ function getUserLocation() {
           content: dot,
       });
 
-      map.panTo({ lat, lng });
-      map.setZoom(18);
+      if (panToUser) {
+        map.panTo({ lat, lng });
+        map.setZoom(18);
+      }
 
       // Find nearest node and connect
       findNearestNode(lat, lng);
@@ -190,8 +218,152 @@ function addMarker(building, highlighted = false) {
   return { marker, iw };
 }
 
+// ── Turn-by-turn directions ───────────────────────────────
+const DirectionsPanel = (() => {
+  const STEP_REACHED_METERS = 20;
+
+  const ARROW_ROTATION = {
+    depart: 0, straight: 0,
+    slight_right: 45, right: 90, sharp_right: 135,
+    slight_left: -45, left: -90, sharp_left: -135,
+  };
+
+  const ARROW_SVG = `
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+         stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 20V4M12 4l-6 6M12 4l6 6"/>
+    </svg>`;
+
+  const PIN_SVG = `
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+         stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/>
+      <circle cx="12" cy="10" r="2.5"/>
+    </svg>`;
+
+  const panel   = document.getElementById('directionsPanel');
+  const header  = document.getElementById('directionsHeader');
+  const title   = document.getElementById('directionsTitle');
+  const summary = document.getElementById('directionsSummary');
+  const list    = document.getElementById('directionsList');
+
+  let activeSteps = [];
+  let currentStepIndex = 0;
+
+  function formatDistance(meters) {
+    return meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${meters} m`;
+  }
+
+  function arrowIcons(color) {
+    return [{
+      icon: {
+        path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+        scale: 2.5,
+        strokeColor: '#ffffff',
+        strokeWeight: 1,
+        fillColor: color,
+        fillOpacity: 1,
+      },
+      offset: '30px',
+      repeat: '90px',
+    }];
+  }
+
+  function markCurrentStep() {
+    activeSteps.forEach((step, i) => step.element.classList.toggle('current', i === currentStepIndex));
+    activeSteps[currentStepIndex]?.element.scrollIntoView({ block: 'nearest' });
+  }
+
+  function show(titleText, summaryText, groups) {
+    list.replaceChildren();
+    title.textContent = titleText;
+    summary.textContent = summaryText;
+    activeSteps = [];
+    currentStepIndex = 0;
+
+    groups.forEach(group => {
+      if (group.heading) {
+        const heading = document.createElement('li');
+        heading.className = 'directions-leg';
+        heading.textContent = group.heading;
+        list.appendChild(heading);
+      }
+
+      group.steps.forEach(step => {
+        const item = document.createElement('li');
+        item.className = 'directions-step';
+
+        const icon = document.createElement('span');
+        icon.className = 'directions-icon';
+        icon.innerHTML = step.maneuver === 'arrive' ? PIN_SVG : ARROW_SVG;
+        if (step.maneuver !== 'arrive') {
+          icon.firstElementChild.style.transform = `rotate(${ARROW_ROTATION[step.maneuver] ?? 0}deg)`;
+        }
+
+        const text = document.createElement('div');
+        text.className = 'directions-text';
+        text.textContent = step.instruction;
+        if (step.note) {
+          const note = document.createElement('div');
+          note.className = 'directions-note';
+          note.textContent = step.note;
+          text.appendChild(note);
+        }
+
+        const distance = document.createElement('span');
+        distance.className = 'directions-distance';
+        distance.textContent = step.distance_m ? formatDistance(step.distance_m) : '';
+
+        item.append(icon, text, distance);
+        item.addEventListener('click', () => {
+          map.panTo({ lat: step.lat, lng: step.lng });
+          map.setZoom(Math.max(map.getZoom(), 18));
+        });
+
+        list.appendChild(item);
+        activeSteps.push({ ...step, element: item });
+      });
+    });
+
+    panel.classList.remove('collapsed');
+    panel.hidden = !activeSteps.length;
+    markCurrentStep();
+  }
+
+  function hide() {
+    panel.hidden = true;
+    activeSteps = [];
+    currentStepIndex = 0;
+  }
+
+  function advance(userLat, userLng) {
+    while (currentStepIndex < activeSteps.length - 1) {
+      const next = activeSteps[currentStepIndex + 1];
+      if (calcDistance(userLat, userLng, next.lat, next.lng) > STEP_REACHED_METERS) break;
+      currentStepIndex++;
+    }
+    markCurrentStep();
+  }
+
+  // Keeps the step counter clear of the panel as it opens, collapses and closes
+  new ResizeObserver(() => {
+    const height = panel.hidden ? 0 : panel.offsetHeight;
+    document.documentElement.style.setProperty('--directions-panel-height', `${height}px`);
+  }).observe(panel);
+
+  header.addEventListener('click', () => panel.classList.toggle('collapsed'));
+  document.getElementById('directionsClose').addEventListener('click', event => {
+    event.stopPropagation();
+    hide();
+  });
+
+  return { show, hide, advance, arrowIcons, formatDistance };
+})();
+
 // ── Route drawing ─────────────────────────────────────────
-function drawRoute(fromLat, fromLng, toBuilding) {
+async function drawRoute(fromLat, fromLng, toBuilding) {
+  hideArButton();
+  DirectionsPanel.hide();
   if (routePolyline) routePolyline.setMap(null);
   if (userMarker)    userMarker.map = null;
 
@@ -210,24 +382,58 @@ function drawRoute(fromLat, fromLng, toBuilding) {
       content: dot,
   });
 
+  // Ask the server for the real walking route (A* over the path nodes).
+  // If nothing is mapped it comes back empty and we fall back to a straight line.
+  let waypoints = [];
+  let method = 'straight_line';
+  let routeInfo = { steps: [], distance: 0, minutes: 0 };
+  try {
+    const data = await fetch(
+      `/api/directions/from-point?lat=${fromLat}&lng=${fromLng}&to=${toBuilding.id}`
+    ).then(r => r.json());
+    waypoints = data.waypoints || [];
+    method = data.method || method;
+    routeInfo = {
+      steps: data.steps || [],
+      distance: data.distance_meters,
+      minutes: data.walk_minutes,
+    };
+  } catch (err) {
+    console.error('Route request failed, using a straight line:', err);
+  }
+
+  const path = [{ lat: fromLat, lng: fromLng }];
+  if (waypoints.length) {
+    waypoints.forEach(w => path.push({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
+  } else {
+    path.push({ lat: toBuilding.latitude, lng: toBuilding.longitude });
+  }
+
   routePolyline = new google.maps.Polyline({
-    path: [
-      { lat: fromLat,             lng: fromLng              },
-      { lat: toBuilding.latitude, lng: toBuilding.longitude },
-    ],
+    path,
     geodesic: true,
-        strokeColor: '#0d2cddd3',
-        strokeOpacity: 0.8,
-        strokeweight: 14,
+    strokeColor: method === 'astar' ? '#22c55e' : '#f59e0b',
+    strokeOpacity: 0.9,
+    strokeWeight: 6.5,
+    icons: DirectionsPanel.arrowIcons(method === 'astar' ? '#22c55e' : '#f59e0b'),
     map,
   });
 
   const bounds = new google.maps.LatLngBounds();
-  bounds.extend({ lat: fromLat,             lng: fromLng              });
-  bounds.extend({ lat: toBuilding.latitude, lng: toBuilding.longitude });
+  path.forEach(p => bounds.extend(p));
   map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
 
-  startProgressiveTracking()
+  startProgressiveTracking();
+
+  if (routeInfo.steps.length) {
+    DirectionsPanel.show(
+      `To ${toBuilding.name}`,
+      `${DirectionsPanel.formatDistance(routeInfo.distance)} · ${routeInfo.minutes} min`,
+      [{ heading: null, steps: routeInfo.steps }]
+    );
+  }
+
+  showArButton(toBuilding.id, waypoints);
 }
 
 let walkedPolyline = null;
@@ -250,7 +456,11 @@ function startProgressiveTracking() {
   });
 
   progressWatchId = navigator.geolocation.watchPosition(
-    position => updateWalkedSegment(fullPath, position.coords.latitude, position.coords.longitude),
+    position => {
+      const { latitude, longitude } = position.coords;
+      updateWalkedSegment(fullPath, latitude, longitude);
+      DirectionsPanel.advance(latitude, longitude);
+    },
     error => console.error('Progress tracking error:', error.code, error.message),
     { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
   );
@@ -278,40 +488,104 @@ function stopProgressiveTracking() {
   if (walkedPolyline) { walkedPolyline.setMap(null); walkedPolyline = null; }
 }
 
-async function drawMultiStopRoute(stopIds) {
-  if (routePolyline) routePolyline.setMap(null);
-  multiRoutePolylines.forEach(p => p.setMap(null));
-  multiRoutePolylines = [];
+async function drawMultiStopRoute(stopIds, withRestPoints = false) {
+  hideArButton();
+  DirectionsPanel.hide();
+  if (HAS_REST_ROUTE) restPointToggle.disabled = true;
 
   try {
-    const data = await fetch('/api/routes/multistop', {
+    const response = await fetch('/api/routes/multistop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stops: stopIds })
-    }).then(r => r.json());
+    });
+    if (!response.ok) throw new Error(`Route request failed (${response.status})`);
+    const data = await response.json();
 
-    if (data.error) {
-      console.error('Multistop route error:', data.error);
-      return;
+    if (data.error) throw new Error(data.error);
+    if (!Array.isArray(data.segments) || !data.segments.length) {
+      throw new Error('The selected stops did not produce a route.');
     }
 
     const bounds = new google.maps.LatLngBounds();
+    const nextPolylines = [];
     data.segments.forEach(seg => {
       const path = seg.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
       const poly = new google.maps.Polyline({
-        path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
-        strokeWeight: 8, map,
+        path,
+        geodesic: true,
+        strokeColor: '#22c55e',
+        strokeOpacity: 0.9,
+        strokeWeight: 8,
+        icons: DirectionsPanel.arrowIcons('#22c55e'),
+        map,
       });
-      multiRoutePolylines.push(poly);
+      nextPolylines.push(poly);
       path.forEach(p => bounds.extend(p));
     });
 
+    stopProgressiveTracking();
+    if (routePolyline) routePolyline.setMap(null);
+    multiRoutePolylines.forEach(polyline => polyline.setMap(null));
+    multiRoutePolylines = nextPolylines;
+    setRestPointLabels(withRestPoints);
+    showingRestPoints = withRestPoints;
+    if (HAS_REST_ROUTE) {
+      restPointToggle.textContent = showingRestPoints
+        ? 'View without resting points'
+        : 'View with resting points';
+    }
+
     map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
     updateStepCounter(data.total_distance_meters);
-    startProgressiveTracking()
+
+    DirectionsPanel.show(
+      'Your route',
+      `${DirectionsPanel.formatDistance(data.total_distance_meters)} · ${data.total_walk_minutes} min`,
+      data.segments.map(seg => ({
+        heading: `${seg.from.name} to ${seg.to.name}`,
+        steps: seg.steps || [],
+      }))
+    );
+
+    // AR follows every leg in order and ends at the last stop
+    const allWaypoints = data.segments.flatMap(seg => seg.waypoints);
+    showArButton(stopIds[stopIds.length - 1], allWaypoints);
   } catch (err) {
     console.error('Failed to draw multi-stop route:', err);
+    if (HAS_REST_ROUTE) {
+      restPointToggle.textContent = showingRestPoints
+        ? 'Retry route without resting points'
+        : 'Retry route with resting points';
+    }
+  } finally {
+    if (HAS_REST_ROUTE) restPointToggle.disabled = false;
   }
+}
+
+function setRestPointLabels(visible) {
+  restPointMarkers.forEach(marker => { marker.map = null; });
+  restPointMarkers = [];
+  if (!visible) return;
+
+  REST_POINT_IDS.forEach(id => {
+    const building = BUILDINGS.find(candidate => candidate.id === id);
+    if (!building) return;
+
+    const label = document.createElement('div');
+    label.className = 'rest-point-label';
+    label.textContent = 'rest point';
+
+    restPointMarkers.push(new google.maps.marker.AdvancedMarkerElement({
+      position: { lat: building.latitude, lng: building.longitude },
+      anchorLeft: '-50%',
+      anchorTop: '-100%',
+      map,
+      title: 'Rest point',
+      content: label,
+      zIndex: 1000,
+    }));
+  });
 }
 
 async function findNearestNode(userLat, userLng) {
@@ -360,6 +634,37 @@ async function findNearestNode(userLat, userLng) {
   } catch (err) {
     console.error('Failed to find nearest node:', err);
   }
+}
+
+// Like getLocationAsFromId() below, but returns the user's actual coordinates
+// instead of snapping to the nearest building (routes now start from the
+// nearest path node, so the building guess is no longer needed).
+function getUserPosition() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) { resolve(null); return; }
+    navigator.geolocation.getCurrentPosition(position => {
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+
+      if (userMarker) userMarker.map = null;
+      const dot = document.createElement('div');
+        dot.style.cssText = `
+          width: 16px; height: 16px;
+          background: #3b82f6;
+          border: 3px solid white;
+          border-radius: 50%;
+          box-shadow: 0 0 0 4px rgba(59,130,246,.3);
+        `;
+        userMarker = new google.maps.marker.AdvancedMarkerElement({
+          position: { lat, lng },
+          map,
+          title: 'You are here',
+          content: dot,
+      });
+
+      resolve({ lat, lng });
+    }, () => resolve(null), { enableHighAccuracy: true, timeout: 6000 });
+  });
 }
 
 function getLocationAsFromId() {
@@ -725,12 +1030,16 @@ document.getElementById('modalBtn').addEventListener('click', async () => {
   const btn = document.getElementById('modalBtn');
   btn.disabled = true;
 
+  hideArButton();   // the old route is about to be replaced
+  DirectionsPanel.hide();
+
   let fromId;
+  let userPoint = null;   // set when the route starts from the user's GPS position
 
   if (usingMyLocation) {
     showModalFeedback('Getting your location…', 'warning');
-    fromId = await getLocationAsFromId();
-    if (!fromId) {
+    userPoint = await getUserPosition();
+    if (!userPoint) {
       showModalFeedback('Could not get your location. Try searching a building instead.', 'warning');
       btn.disabled = false;
       return;
@@ -744,19 +1053,27 @@ document.getElementById('modalBtn').addEventListener('click', async () => {
     }
   }
 
-  if (fromId === toId) {
+  if (!usingMyLocation && fromId === toId) {
     showModalFeedback('Start and destination are the same building.', 'warning');
     btn.disabled = false;
     return;
   }
 
   try {
-    const data = await fetch(`/api/directions?from=${fromId}&to=${toId}`).then(r => r.json());
+    // From the user's position: snap to the nearest path node, then A*.
+    // From a building: A* between the two building nodes.
+    const url = userPoint
+      ? `/api/directions/from-point?lat=${userPoint.lat}&lng=${userPoint.lng}&to=${toId}`
+      : `/api/directions?from=${fromId}&to=${toId}`;
+    const data = await fetch(url).then(r => r.json());
 
     // Draw route
     if (routePolyline) routePolyline.setMap(null);
-    if (data.waypoints?.length >= 2) {
+    let routeDrawn = false;
+    if (data.waypoints?.length >= 1 && (userPoint || data.waypoints.length >= 2)) {
       const path = data.waypoints.map(w => ({ lat: w.lat ?? w.latitude, lng: w.lng ?? w.longitude }));
+      // connect the blue "you are here" dot to the first path node
+      if (userPoint) path.unshift({ lat: userPoint.lat, lng: userPoint.lng });
       routePolyline = new google.maps.Polyline({
         path, geodesic: true, strokeColor: '#22c55e', strokeOpacity: 0.9,
         strokeWeight: 6.5, map,
@@ -764,8 +1081,12 @@ document.getElementById('modalBtn').addEventListener('click', async () => {
       const bounds = new google.maps.LatLngBounds();
       path.forEach(p => bounds.extend(p));
       map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+      routeDrawn = true;
     } else {
-      const fromB = BUILDINGS.find(b => b.id == fromId);
+      // No mapped path: straight line from the start (GPS point or building) to the destination
+      const fromB = userPoint
+        ? { latitude: userPoint.lat, longitude: userPoint.lng }
+        : BUILDINGS.find(b => b.id == fromId);
       const toB   = BUILDINGS.find(b => b.id == toId);
       if (fromB && toB) {
         routePolyline = new google.maps.Polyline({
@@ -776,11 +1097,15 @@ document.getElementById('modalBtn').addEventListener('click', async () => {
         bounds.extend({ lat: fromB.latitude, lng: fromB.longitude });
         bounds.extend({ lat: toB.latitude, lng: toB.longitude });
         map.fitBounds(bounds, { top: 80, right: 60, bottom: 80, left: 60 });
+        routeDrawn = true;
       }
     }
 
     // Update step counter
     updateStepCounter(data.distance_meters);
+
+    // The route is highlighted: now AR can follow it
+    if (routeDrawn) showArButton(toId, data.waypoints);
 
   } catch (err) {
     console.error('Directions error:', err);
@@ -804,6 +1129,61 @@ function toggleTheme(){
 }
 toggleTheme();
 
+// ── AR camera button ──────────────────────────────────────
+// Appears (top right) only once a route is highlighted. Tapping it opens the
+// AR view, which follows the highlighted route node by node.
+const arCameraBtn = document.getElementById('arCameraBtn');
+let activeArRoute = null;   // { to: buildingId, waypoints: [{ lat, lng, name }] }
+
+function showArButton(toBuildingId, waypoints) {
+  activeArRoute = {
+    to: Number(toBuildingId),
+    waypoints: (waypoints || []).map(w => ({
+      lat:  w.lat ?? w.latitude,
+      lng:  w.lng ?? w.longitude,
+      name: w.name || '',
+    })),
+  };
+  arCameraBtn.hidden = false;
+}
+
+// Separate function so tests can check where the button sends the user
+function navigateTo(url) {
+  window.location.href = url;
+}
+
+function hideArButton() {
+  activeArRoute = null;
+  arCameraBtn.hidden = true;
+}
+
+arCameraBtn.addEventListener('click', async () => {
+  if (!activeArRoute) return;
+
+  // iPhones only allow compass access from a tap, so ask here, on the tap.
+  // (If the browser forgets it on the next page, AR shows one "Start AR" button.)
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try {
+      await DeviceOrientationEvent.requestPermission();
+    } catch (err) {
+      console.error('Orientation permission error:', err);
+    }
+  }
+
+  // Hand the highlighted route to the AR page so both follow the same path
+  try {
+    sessionStorage.setItem('arRoute', JSON.stringify({
+      to:        activeArRoute.to,
+      waypoints: activeArRoute.waypoints,
+      savedAt:   Date.now(),
+    }));
+  } catch (err) {
+    console.error('Could not save route for AR:', err);   // AR will just fetch a fresh route
+  }
+  navigateTo(`/ar?to=${activeArRoute.to}&route=1`);
+});
+
 // ── Step Counter ──────────────────────────────────────────
 let totalSteps = 0;
 const STEP_GOAL = 10000;
@@ -811,7 +1191,7 @@ const STEP_GOAL = 10000;
 function updateStepCounter(distanceMeters) {
   const steps = Math.round(distanceMeters / 0.762); // avg stride 76.2cm
   const calories = Math.round(steps * 0.04);
-  totalSteps += steps;
+  totalSteps = steps;
 
   const counter = document.getElementById('stepCounter');
   counter.style.display = 'block';

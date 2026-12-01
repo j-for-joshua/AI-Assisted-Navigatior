@@ -5,3 +5,12 @@ __pycache__/
 .env
 /.tmp.drivedownload/
 /.tmp.driveupload/
+templates/ar_test.html
+templates/ar.html
+static/js/ar nav.js
+static/js/ar-components.js
+static/js/ar-test.js
+static/js/ar.js
+static/js/navigation.js
+static/css/ar.css
+tests/

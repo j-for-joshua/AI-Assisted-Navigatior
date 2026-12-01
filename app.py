@@ -1,7 +1,6 @@
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
 from functools import wraps
 from dotenv import load_dotenv
-from pathlib import Path
 from google import genai
 from google.genai import types
 from groq import Groq
@@ -14,45 +13,50 @@ import math
 import re
 import time
 import difflib
+import heapq
 import PyPDF2
 from datetime import datetime
 import uuid
 
 load_dotenv()
- 
+
 app = Flask(__name__)
 app.config['DATABASE'] = os.path.join(os.path.dirname(__file__), 'instance', 'campus.db')
 app.config['SECRET_KEY'] = os.getenv("SECRET_KEY")
- 
+
 _gemini_client = genai.Client()
 
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 BOOKING_PASSWORD = os.getenv("BOOKING_PASSWORD")
 GEMINI_MODEL = "gemini-3.5-flash"
-GEMINI_TIMEOUT_SECONDS = 7            # after this, we move on to Groq
-GROQ_MODEL = "openai/gpt-oss-120b"  # swap for any chat model listed in your Groq console
- 
-# Groq gets its own timeout so the 2nd fallback can't hang forever either
+GEMINI_TIMEOUT_SECONDS = 7
+GROQ_MODEL = "openai/gpt-oss-120b"
+
+# Groq client with a request timeout
 _groq_client = (
     Groq(api_key=os.getenv("GROQ_API_KEY"), timeout=10.0)
     if os.getenv("GROQ_API_KEY") else None
 )
- 
-# Worker threads let us enforce the 7s limit on the Gemini call
+
+# Thread pool used to enforce the Gemini request timeout
 _llm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
+# Average walking speed used to turn distances into minutes
+WALK_METERS_PER_MINUTE = 80
 
-# ---------------------------------------------------------------------------
+# Shared day-name to day-of-week mappings
+DAYS_MAP = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5}
+DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+
 # Generate Session ID for Timetable Management
-# ---------------------------------------------------------------------------
 def get_session_id():
     if 'session_id' not in session:
         session['session_id'] = str(uuid.uuid4())
     return session['session_id']
 
-#----------------------------------------------------------------------------
-#Login Page
-#----------------------------------------------------------------------------
+
+# Authentication
 def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -63,6 +67,7 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated
 
+
 def booking_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -71,9 +76,8 @@ def booking_required(f):
         return f(*args, **kwargs)
     return decorated
 
-# ---------------------------------------------------------------------------
-# Rate limiting & lightweight CSRF guard
-# ---------------------------------------------------------------------------
+
+# Rate limiting and lightweight CSRF guard
 _rate_limits = {}
 _RATE_LIMIT_WINDOW = 60
 _RATE_LIMITS = {
@@ -118,9 +122,7 @@ def protect_mutating_requests():
     return None
 
 
-# ---------------------------------------------------------------------------
 # Database helpers
-# ---------------------------------------------------------------------------
 def get_db():
     conn = sqlite3.connect(app.config['DATABASE'])
     conn.row_factory = sqlite3.Row
@@ -166,25 +168,6 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
-            CREATE TABLE IF NOT EXISTS directions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                from_building_id INTEGER REFERENCES buildings(id) ON DELETE CASCADE,
-                to_building_id INTEGER REFERENCES buildings(id) ON DELETE CASCADE,
-                instruction TEXT NOT NULL,
-                distance_meters REAL,
-                walk_minutes REAL,
-                landmarks TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-                         
-            CREATE TABLE IF NOT EXISTS route_waypoints (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                direction_id INTEGER REFERENCES directions(id) ON DELETE CASCADE,
-                sequence INTEGER NOT NULL,
-                latitude REAL NOT NULL,
-                longitude REAL NOT NULL
-            );
-                         
             CREATE TABLE IF NOT EXISTS timetables (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
@@ -196,8 +179,8 @@ def init_db():
                 venue TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
-                        
-             CREATE TABLE IF NOT EXISTS path_nodes (
+
+            CREATE TABLE IF NOT EXISTS path_nodes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT,
                 latitude REAL NOT NULL,
@@ -213,7 +196,8 @@ def init_db():
                 to_node_id INTEGER REFERENCES path_nodes(id) ON DELETE CASCADE,
                 distance_meters REAL NOT NULL,
                 walkable INTEGER DEFAULT 1
-            );   
+            );
+
             CREATE TABLE IF NOT EXISTS bookings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 building_id INTEGER REFERENCES buildings(id) ON DELETE CASCADE,
@@ -225,64 +209,72 @@ def init_db():
                 end_time TEXT NOT NULL,
                 contact TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );         
-
-            CREATE TABLE IF NOT EXISTS query_responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                normalized_query TEXT UNIQUE NOT NULL,
-                response_template TEXT NOT NULL,
-                entity_type TEXT,
-                hits INTEGER DEFAULT 1,
-                gemini_version TEXT DEFAULT 'gemini-3.5-flash',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS query_feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                query TEXT NOT NULL,
-                response TEXT,
-                user_rating INTEGER,
-                was_helpful BOOLEAN,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
         db.commit()
         db.execute("""
-            DELETE FROM path_edges 
+            DELETE FROM path_edges
             WHERE from_node_id NOT IN (SELECT id FROM path_nodes)
                OR to_node_id   NOT IN (SELECT id FROM path_nodes)
         """)
 
-client = genai.Client()
 
-# ---------------------------------------------------------------------------
-# AI Chat helpers
-# ---------------------------------------------------------------------------
-def get_compressed_context(buildings, offices, spaces, routes):
+# Geometry helpers
+def haversine_distance(lat1, lon1, lat2, lon2):
+    """Great-circle distance in meters between two lat/lng points."""
+    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371000 * 2 * math.asin(math.sqrt(a))
+
+
+def get_compass_direction(lat1, lon1, lat2, lon2):
+    """8-point compass direction from point 1 to point 2 (e.g. 'northeast')."""
+    dlat = lat2 - lat1
+    dlon = (lon2 - lon1) * math.cos(math.radians(lat1))
+    angle = math.degrees(math.atan2(dlon, dlat)) % 360
+    directions = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']
+    return directions[round(angle / 45) % 8]
+
+
+# AI context
+def get_compressed_context(buildings, offices, spaces):
     lines = ["CAMPUS: Moses Orshio Adasu University, Makurdi, Nigeria\n"]
-    
+
     lines.append("BUILDINGS:")
     for b in buildings:
         lines.append(f"- {b['name']} ({b.get('short_name','')}) | {b['category']} | {b['floor_count']} floors | {b['latitude']:.4f},{b['longitude']:.4f} | {(b.get('description','') or '')[:80]}")
-    
+
     lines.append("\nOFFICES:")
     for o in offices:
         lines.append(f"- {o['name']} | {o.get('department','')} | {o.get('building_name','')} Floor {o.get('floor',1)} | {o.get('contact','')}")
-    
+
     lines.append("\nSPACES:")
     for s in spaces:
         lines.append(f"- {s['name']} ({s.get('short_code','')}) | {s['space_type']} | {s.get('building_name','')} Floor {s.get('floor',0)} | Cap:{s.get('capacity','?')}")
-    
-    lines.append("\nROUTES:")
-    for r in routes:
-        lines.append(f"- {r.get('from_name','')} → {r.get('to_name','')} | {r.get('walk_minutes',0)}min | {r.get('instruction','')[:60]}")
-    
+
     return "\n".join(lines)
 
-# ---------------------------------------------------------------------------
-# Timetable Management
-# ---------------------------------------------------------------------------
+
+_campus_context_cache = None
+_campus_context_dirty = True  # set True whenever buildings change
+
+
+def get_cached_context():
+    global _campus_context_cache, _campus_context_dirty
+    if _campus_context_dirty or _campus_context_cache is None:
+        db = get_db()
+        buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
+        offices = [dict(o) for o in db.execute("SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id").fetchall()]
+        spaces = [dict(s) for s in db.execute("SELECT s.*, b.name as building_name FROM spaces s LEFT JOIN buildings b ON s.building_id=b.id").fetchall()]
+        db.close()
+        _campus_context_cache = get_compressed_context(buildings, offices, spaces)
+        _campus_context_dirty = False
+    return _campus_context_cache
+
+
+# Timetable management
 def extract_text_from_pdf(pdf_file):
     try:
         pdf_reader = PyPDF2.PdfReader(pdf_file)
@@ -297,15 +289,14 @@ def extract_text_from_pdf(pdf_file):
         return None
 
 
-def parse_timetable_with_gemini(text, venue_hints=""):
-    """Primary parser. Returns a dict with a "courses" key, or raises on failure."""
-    # NEW: known campus venues, so abbreviations resolve to real names
+def _timetable_prompt(text, venue_hints):
+    """Prompt shared by the Gemini and Groq timetable parsers."""
     venue_block = (
         "KNOWN CAMPUS VENUES (when a venue clearly matches one of these, return that "
         "venue's full name exactly as listed; otherwise keep the venue as written):\n"
         f"{venue_hints}\n\n" if venue_hints else ""
     )
-    prompt = f"""Parse this university timetable and return ONLY valid JSON with no extra text:
+    return f"""Parse this university timetable and return ONLY valid JSON with no extra text, in this exact shape:
 {{
   "courses": [
     {{
@@ -325,9 +316,13 @@ If a field is not visible use null
 {venue_block}TIMETABLE TEXT:
 {text[:8000]}
 """
+
+
+def parse_timetable_with_gemini(text, venue_hints=""):
+    """Primary parser. Returns a dict with a "courses" key, or raises on failure."""
     response = _gemini_client.models.generate_content(
         model=GEMINI_MODEL,
-        contents=prompt,
+        contents=_timetable_prompt(text, venue_hints),
     )
     if not response or not response.text:
         raise ValueError("Gemini returned an empty response")
@@ -340,42 +335,11 @@ If a field is not visible use null
 
 def parse_timetable_with_groq(text, venue_hints=""):
     """Second fallback. Returns a dict with a "courses" key, or raises on failure."""
-    # NEW: same known-venue list as the Gemini parser above
-    venue_block = (
-        "KNOWN CAMPUS VENUES (when a venue clearly matches one of these, return that "
-        "venue's full name exactly as listed; otherwise keep the venue as written):\n"
-        f"{venue_hints}\n\n" if venue_hints else ""
-    )
     if _groq_client is None:
         raise RuntimeError("GROQ_API_KEY is not set")
 
-    prompt = f"""Parse this university timetable and return ONLY valid JSON with no extra text, in this exact shape:
-{{
-  "courses": [
-    {{
-      "course_code": "CMP 401",
-      "day": "Monday",
-      "start_time": "09:00",
-      "end_time": "11:00",
-      "venue": "CSC Theatre"
-    }}
-  ]
-}}
-
-Days must be: Monday, Tuesday, Wednesday, Thursday, Friday, Saturday
-Times in 24-hour format HH:MM
-If a field is not visible use null
-
-{venue_block}TIMETABLE TEXT:
-{text[:8000]}
-"""
-    # CHANGED: response_format={"type": "json_object"} (Groq's strict JSON mode)
-    # was causing a hard failure -- "Failed to validate JSON...failed_generation: ''"
-    # -- meaning the model's raw output didn't satisfy Groq's own validator and
-    # Groq discarded it entirely, giving back nothing to even parse. Dropping
-    # strict mode and instead instructing + lenient-parsing the output (the
-    # same approach that already works fine for the Gemini parser above) avoids
-    # relying on that validator at all.
+    # Plain-text JSON output with lenient parsing. Reasoning effort is kept low so
+    # token budget is spent on the JSON rather than on hidden reasoning.
     resp = _groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=[
@@ -384,21 +348,21 @@ If a field is not visible use null
                 "object described by the user -- no explanation, no preamble, no markdown "
                 "code fences, no reasoning shown, nothing before or after the JSON."
             )},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": _timetable_prompt(text, venue_hints)},
         ],
         temperature=0.2,
-        max_tokens=2000,
+        max_tokens=4096,
+        extra_body={"reasoning_effort": "low"},
     )
-    raw = (resp.choices[0].message.content or "").strip()
+    choice = resp.choices[0]
+    raw = (choice.message.content or "").strip()
     if not raw:
-        raise ValueError("Groq returned an empty response")
+        raise ValueError(f"Groq returned an empty response (finish_reason={choice.finish_reason})")
 
     if raw.startswith("```"):
         raw = raw.split("```")[1].replace("json", "").strip()
 
-    # NEW: safety net for when the model adds a stray sentence before/after the
-    # JSON despite being told not to -- pull out just the {...} block rather
-    # than failing the whole parse over a wrapper sentence.
+    # Extract the JSON object if the model wrapped it in extra text
     if not raw.startswith("{"):
         start, end = raw.find("{"), raw.rfind("}")
         if start != -1 and end != -1 and end > start:
@@ -409,7 +373,7 @@ If a field is not visible use null
 
 def parse_timetable_text(text, venue_hints=""):
     """
-    Tries Gemini (7s limit) -> Groq for timetable parsing, mirroring the same
+    Tries Gemini (with a timeout) -> Groq for timetable parsing, mirroring the same
     fallback pattern used for /api/chat. Returns the parsed dict, or None if
     both providers fail so the caller can show a "please paste as text" error.
     """
@@ -435,16 +399,9 @@ def parse_timetable_text(text, venue_hints=""):
     return None
 
 
-# NEW: lets someone just type their courses straight into the chat box
-# ("Monday CMP 441 – TLT A CMP 411 – FSCLR1...") instead of having to use the
-# separate upload form, and then say "plan my day" to get a route. Both
-# helpers below are deliberately cheap regex checks — they run on every chat
-# message, so we don't want to burn an LLM call just to decide whether a
-# message MIGHT be a timetable before we've decided it's worth parsing.
-#
-# Matches things like "CMP 441 – TLT A" or "CMP441-TLT A": 2-6 uppercase
-# letters, optional space, 3 digits, then a hyphen/en-dash/em-dash, then the
-# venue text. Case-insensitive so "cmp 441" still counts.
+# Inline timetable detection. These regex checks run on every chat message
+# before any model call. A course match is a course code followed by a venue,
+# e.g. 'CMP 441 - TLT A'.
 _COURSE_CODE_PATTERN = re.compile(r'[A-Za-z]{2,6}\s?\d{3}\s*[-\u2013\u2014]\s*\S+')
 
 # "plan my day", "plan my week", "plan today's route", "plan my schedule", etc.
@@ -482,24 +439,15 @@ def extract_named_day(text):
 
 
 def safe_day_name(day_num):
-    """DAY_NAMES only covers Monday-Saturday (this schema has no Sunday
-    classes), but datetime.now().weekday() can return 6 for Sunday. Guards
-    every place that turns a day number into display text so a chat request
-    made on a Sunday can't ever crash with an IndexError."""
+    """Returns the day name for a day index, or "today" when the index is outside Monday-Saturday."""
     if day_num is not None and 0 <= day_num < len(DAY_NAMES):
         return DAY_NAMES[day_num]
     return "today"
 
 
-# NEW: people typing classes into chat usually list them in order without
-# giving times ("Monday CMP 441 – TLT A CMP 411 – FSCLR1"). The parser
-# correctly returns null for those times, but the timetables table needs a
-# start/end time on every row (and route ordering sorts by start_time), so
-# without this step every such course was being skipped as "invalid".
-# This fills in placeholder times ONLY for courses that have none, keeping
-# the order the person typed them in. Real times are never overwritten.
 def fill_missing_times(schedule, first_start_minutes=8 * 60, slot_minutes=60):
     """
+    Assigns placeholder times to courses listed without any, keeping the order given.
     Returns (schedule, times_assumed). For each day, courses missing both
     start and end time get consecutive one-hour slots starting at 08:00, in
     listed order. A course with only one of the two gets the other side set
@@ -536,8 +484,7 @@ def fill_missing_times(schedule, first_start_minutes=8 * 60, slot_minutes=60):
                 course["start_time"] = to_hhmm(to_minutes(end) - slot_minutes)
                 times_assumed = True
         except (ValueError, AttributeError):
-            # Malformed time string from the model — leave the course as-is
-            # and let store_parsed_schedule() skip it like it always has.
+            # Malformed time string: leave the course unchanged; it will be skipped on storage
             continue
 
     return schedule, times_assumed
@@ -551,8 +498,6 @@ def format_day_plan_as_chat_reply(plan, day_name, times_assumed=False):
     """
     if plan.get("message"):
         # No route to build (single class, everything in one building, etc.)
-        # — just relay the plain-English message build_day_plan() already
-        # generated for exactly this situation.
         return f"For {day_name}: {plan['message']}"
 
     stops = plan.get("stops", [])
@@ -560,8 +505,7 @@ def format_day_plan_as_chat_reply(plan, day_name, times_assumed=False):
     total_minutes = route.get("total_walk_minutes", 0)
     total_distance = route.get("total_distance_meters", 0)
 
-    # Build a short "CMP 441 → CMP 411 → CMP 491" style sequence from the
-    # course codes, so the person can see the shape of their day at a glance.
+    # A "CMP 441 → CMP 411 → CMP 491" style sequence of the day
     sequence = " → ".join(s["course_code"] for s in stops if s.get("course_code"))
 
     reply = f"Here's your {day_name} plan: {sequence}. "
@@ -578,8 +522,6 @@ def format_day_plan_as_chat_reply(plan, day_name, times_assumed=False):
             reply += f" — {nearest.get('name', 'a nearby spot')} is close by if you want to wait somewhere."
         else:
             reply += "."
-    # (Removed the old "no long gaps, tight schedule" sentence: with placeholder
-    # times it would be a claim we can't actually back up.)
     if times_assumed:
         reply = reply.rstrip()  # avoid a double space before the note
         reply += " You didn't give times, so I assumed back-to-back classes in the order you listed them."
@@ -593,31 +535,39 @@ def format_day_plan_as_chat_reply(plan, day_name, times_assumed=False):
     return reply.strip()
 
 
-# NEW: strips a venue/code down to lowercase letters and digits only, so
-# "FSCLR1", "FSCLR 1", "fsclr-1" and "F.S.C.L.R. 1" all compare as equal.
-# The old matcher compared raw strings, so a stored code with a space or a
-# hyphen never matched what a student typed without one.
 def normalize_venue_key(text):
+    """Reduces text to lowercase letters and digits so venue codes compare consistently."""
     return re.sub(r'[^a-z0-9]', '', (text or '').lower())
 
+def _venue_candidates(db):
+    """Flat list of (normalized_label, building_id) from buildings AND spaces.
+    A space resolves to the building it lives in; spaces with no building_id are
+    skipped because there's nothing to route to."""
+    candidates = []
+    for b in db.execute("SELECT id, name, short_name FROM buildings").fetchall():
+        for label in (b['name'], b['short_name']):
+            key = normalize_venue_key(label)
+            if key:
+                candidates.append((key, b['id']))
+    for sp in db.execute("SELECT building_id, name, short_code FROM spaces").fetchall():
+        if sp['building_id'] is None:
+            continue
+        for label in (sp['name'], sp['short_code']):
+            key = normalize_venue_key(label)
+            if key:
+                candidates.append((key, sp['building_id']))
+    return candidates
 
-# CHANGED: was a single raw-substring check. It now tries progressively looser
-# matches and stops at the first layer that finds something:
-#   1) exact match after normalization (name / short_name / short_code)
-#   2) a known name or code appears INSIDE the venue text (longest wins, so
-#      "tlt2b" beats a shorter "tlt")
-#   3) the venue text appears inside a known name (only if unambiguous)
-#   4) close fuzzy match (handles a one-letter typo)
-# Returns the building id to route to, or None if nothing convincing matches.
 def get_building_id_from_venue(venue_name, db):
+    """
+    Resolves a venue string to a building id using progressively looser matching:
+    exact, contained label, containing label, then fuzzy. Returns None if nothing matches.
+    """
     venue_key = normalize_venue_key(venue_name)
     if not venue_key:
         return None
 
-    # Build a flat list of (normalized_label, building_id) candidates from
-    # buildings AND spaces. A space resolves to the building it lives in;
-    # spaces with no building_id are skipped because there's nothing to route to.
-    candidates = []
+    candidates = _venue_candidates(db)
     for b in db.execute("SELECT id, name, short_name FROM buildings").fetchall():
         for label in (b['name'], b['short_name']):
             key = normalize_venue_key(label)
@@ -659,12 +609,114 @@ def get_building_id_from_venue(venue_name, db):
 
     return None
 
+# Places listed in a chat message: "from A to B, C and D" or "going to A, B and C"
+_FROM_TO_PATTERN = re.compile(
+    r"\bfrom\s+(.+?)\s+to\s+(.+?)(?:\s+(?:today|tomorrow|tonight)\b|[.?!]|$)",
+    re.IGNORECASE,
+)
+_GOING_TO_PATTERN = re.compile(
+    r"\b(?:going|heading|walking|go|head)\s+to\s+(.+?)(?:\s+(?:today|tomorrow|tonight)\b|[.?!]|$)",
+    re.IGNORECASE,
+)
 
-# NEW: a compact "Name (CODE)" list of every known venue. It's handed to the
-# timetable parser so it can turn what the student typed ("TLT A") into the
-# campus's real name ("Twin Lecture Theatre A"), the same bridging the chat
-# assistant already does well because it can see the campus data.
+
+def _split_place_list(text):
+    """Splits 'A, B and C' style text on commas, semicolons, '&' and 'then'.
+    'and' is handled by the caller, because some building names contain it."""
+    pieces = re.split(r",|;|&|\bthen\b", text, flags=re.IGNORECASE)
+    return [piece.strip(" .") for piece in pieces if piece.strip(" .")]
+
+
+def parse_listed_stops(query, db):
+    """
+    Reads the places named in a message ("from A to B, C and D" or "going to A, B
+    and C") and matches each one to a building.
+
+    Returns None when the message names fewer than two places. Otherwise returns
+    {"stop_ids": [...], "unmatched": [...]}: the buildings found, in order, and
+    the places that could not be matched.
+    """
+    match = _FROM_TO_PATTERN.search(query)
+    if match:
+        places = [match.group(1)] + _split_place_list(match.group(2))
+    else:
+        match = _GOING_TO_PATTERN.search(query)
+        if not match:
+            return None
+        places = _split_place_list(match.group(1))
+
+    known_names = {key for key, _ in _venue_candidates(db)}
+    stop_ids, unmatched, mentioned = [], [], 0
+
+    for place in places:
+        # "A and B" is two places, unless the whole phrase is itself a known name
+        parts = [place]
+        if re.search(r"\band\b", place, re.IGNORECASE) and normalize_venue_key(place) not in known_names:
+            parts = re.split(r"\band\b", place, flags=re.IGNORECASE)
+
+        for part in parts:
+            part = part.strip(" .")
+            if not part:
+                continue
+            mentioned += 1
+            building_id = get_building_id_from_venue(part, db)
+            if building_id is None:
+                unmatched.append(part)
+            elif not stop_ids or stop_ids[-1] != building_id:
+                stop_ids.append(building_id)
+
+    if mentioned < 2:
+        return None
+    return {"stop_ids": stop_ids, "unmatched": unmatched}
+
+
+def build_stops_plan(stop_ids, db):
+    """Plan for an explicit list of building ids, in the same shape as build_day_plan()."""
+    route = chain_stops(db, stop_ids)
+
+    unique_ids = list(set(stop_ids))
+    placeholders = ",".join("?" * len(unique_ids))
+    names = {
+        row["id"]: row["name"]
+        for row in db.execute(f"SELECT id, name FROM buildings WHERE id IN ({placeholders})", unique_ids).fetchall()
+    }
+
+    total_steps = round(route["total_distance_meters"] / 0.762)
+    return {
+        "day": None,
+        "stops": [{"building_id": bid, "building_name": names.get(bid, "")} for bid in stop_ids],
+        "skipped": [],
+        "route": route,
+        "nearby_per_stop": [],
+        "breaks": [],
+        "total_steps": total_steps,
+        "total_calories": round(total_steps * 0.04),
+        "class_stop_ids": stop_ids,
+        "route_stop_ids": stop_ids,
+        "rest_points": [],
+        "rest_point_ids": [],
+    }
+
+
+def format_stops_plan_as_chat_reply(plan, unmatched=()):
+    """Short chat reply for a route built from places listed in a message."""
+    route = plan["route"]
+    names = [stop["building_name"] for stop in plan["stops"]]
+
+    reply = f"Here's your route: {' → '.join(names)}. "
+    reply += f"That's about {route['total_distance_meters']}m of walking, roughly {route['total_walk_minutes']} minutes. "
+
+    estimated = [seg for seg in route["segments"] if seg["method"] == "straight_line"]
+    if estimated:
+        reply += f"{len(estimated)} leg(s) aren't on a mapped path yet, so those are straight-line estimates. "
+    if unmatched:
+        reply += f"I couldn't find {', '.join(unmatched)} on the campus map. "
+
+    reply += "Tap Plan My Day to see it on the map."
+    return reply
+
 def get_venue_hints(db, max_chars=3500):
+    """Builds a compact 'Name (CODE)' list of known venues for the timetable parser."""
     parts = []
     for b in db.execute("SELECT name, short_name FROM buildings").fetchall():
         parts.append(f"{b['name']} ({b['short_name']})" if b['short_name'] else b['name'])
@@ -673,27 +725,13 @@ def get_venue_hints(db, max_chars=3500):
     return "; ".join(parts)[:max_chars]
 
 
-# NEW: pulled out into shared constants so upload_timetable(), the inline
-# chat-timetable feature below, and calculate_energy_between_classes() all
-# agree on the same day-name <-> day-of-week mapping instead of each having
-# their own copy that could drift out of sync.
-DAYS_MAP = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5}
-DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-
-
-# NEW: this is the insertion logic that used to live inline inside
-# upload_timetable(). Pulling it out means the new "just type your courses
-# into chat" feature further down can reuse the EXACT same parsing/storage
-# rules (same day validation, same venue-to-building resolution) instead of
-# duplicating that logic and risking the two paths drifting apart.
 def store_parsed_schedule(schedule, session_id, db, clear_mode="all"):
     """
     Takes the dict returned by parse_timetable_text() (i.e. {"courses": [...]})
     and writes valid rows into the `timetables` table for this session.
 
     clear_mode controls what gets wiped before inserting:
-      - "all":        delete every existing row for this session first. This is
-                       what /api/timetable/upload has always done (a fresh
+      - "all":        delete every existing row for this session first (a fresh
                        upload replaces the whole week).
       - "days_only":  delete only the rows for the specific day(s) present in
                        `schedule`, leaving any other already-stored days alone.
@@ -709,9 +747,7 @@ def store_parsed_schedule(schedule, session_id, db, clear_mode="all"):
     if clear_mode == "all":
         db.execute("DELETE FROM timetables WHERE session_id = ?", (session_id,))
     elif clear_mode == "days_only":
-        # Figure out which day_of_week values this batch actually covers,
-        # and only clear those — everything else stored for this session
-        # (e.g. other days from an earlier full-week upload) is left intact.
+        # Clear only the days present in this batch
         days_present = set()
         for course in courses:
             day_raw = (course.get('day') or '').strip().lower()
@@ -722,7 +758,7 @@ def store_parsed_schedule(schedule, session_id, db, clear_mode="all"):
                 "DELETE FROM timetables WHERE session_id = ? AND day_of_week = ?",
                 (session_id, day_num)
             )
-    # any other value of clear_mode: don't clear anything (append-only)
+    # Any other mode appends without clearing
 
     skipped_courses = []
     inserted_count = 0
@@ -757,47 +793,42 @@ def store_parsed_schedule(schedule, session_id, db, clear_mode="all"):
 def calculate_energy_between_classes(db, session_id):
     """Calculate energy spent and steps between consecutive classes."""
     timetables = db.execute("""
-        SELECT * FROM timetables 
-        WHERE session_id = ? 
+        SELECT * FROM timetables
+        WHERE session_id = ?
         ORDER BY day_of_week, start_time
     """, (session_id,)).fetchall()
-    
+
     if not timetables:
         return []
-    
+
     insights = []
-    
+
     for i in range(len(timetables) - 1):
         current = dict(timetables[i])
         next_class = dict(timetables[i + 1])
-        
-        # If different days, skip
+
+        # Only compare classes on the same day
         if current['day_of_week'] != next_class['day_of_week']:
             continue
-        
-        # Parse times
+
         curr_end = datetime.strptime(current['end_time'], '%H:%M')
         next_start = datetime.strptime(next_class['start_time'], '%H:%M')
         time_gap = (next_start - curr_end).total_seconds() / 60  # minutes
-        
-        # Get building coordinates
+
         curr_building = db.execute("SELECT latitude, longitude FROM buildings WHERE id = ?", (current['building_id'],)).fetchone() if current['building_id'] else None
         next_building = db.execute("SELECT latitude, longitude FROM buildings WHERE id = ?", (next_class['building_id'],)).fetchone() if next_class['building_id'] else None
-        
+
         distance_km = 0
         if curr_building and next_building:
-            # Haversine formula
-            from math import radians, sin, cos, sqrt, atan2
-            lat1, lon1 = radians(curr_building['latitude']), radians(curr_building['longitude'])
-            lat2, lon2 = radians(next_building['latitude']), radians(next_building['longitude'])
-            dlat, dlon = lat2 - lat1, lon2 - lon1
-            a = sin(dlat/2)**2 + cos(lat1)*cos(lat2)*sin(dlon/2)**2
-            distance_km = 6371 * 2 * atan2(sqrt(a), sqrt(1-a))
-        
+            distance_km = haversine_distance(
+                curr_building['latitude'], curr_building['longitude'],
+                next_building['latitude'], next_building['longitude']
+            ) / 1000
+
         steps = int(distance_km * 1312)  # 1 km ≈ 1312 steps
         calories = steps * 0.04  # rough estimate
-        
-        insight = {
+
+        insights.append({
             'from': current['course_code'],
             'to': next_class['course_code'],
             'time_gap_minutes': int(time_gap),
@@ -805,11 +836,42 @@ def calculate_energy_between_classes(db, session_id):
             'estimated_steps': steps,
             'estimated_calories': round(calories, 1),
             'tight': time_gap < 15,  # Flag if less than 15 minutes
-            'day': DAY_NAMES[current['day_of_week']]  # NEW: uses the shared constant defined above
-        }
-        insights.append(insight)
-    
+            'day': DAY_NAMES[current['day_of_week']]
+        })
+
     return insights
+
+
+def build_timetable_reply(message, courses, skipped_count, history):
+    """Returns a natural-language reply to a message sent with a timetable,
+    or None if no model responds."""
+    ordered = sorted(
+        courses,
+        key=lambda c: (DAYS_MAP.get((c.get("day") or "").strip().lower(), 99), c.get("start_time") or "")
+    )
+    course_lines = "\n".join(
+        f"{c.get('day') or 'day not given'} | {c.get('course_code') or 'code not given'} | "
+        f"{c.get('start_time') or '?'}-{c.get('end_time') or '?'} | {c.get('venue') or 'venue not given'}"
+        for c in ordered
+    )
+    skipped_note = (
+        f"- {skipped_count} course(s) could not be read fully and were left out; mention this briefly.\n"
+        if skipped_count else ""
+    )
+    system_prompt = f"""You are the MOAUM Navigator assistant for Moses Orshio Adasu University (MOAUM), Makurdi, Benue State, Nigeria.
+A student has just uploaded their timetable together with a message. The timetable was parsed into these courses (day | course code | time | venue):
+{course_lines}
+
+Rules:
+- Answer the student's message naturally, like a helpful student, using contractions.
+- Include the parsed courses in your reply, grouped by day with one line per day, and do not leave any out.
+{skipped_note}- Tell them they can tap the Plan My Day button below your reply to get their walking route.
+- Plain text only: no bullet points, headers or tables.
+- Keep it under 150 words unless the message needs more.
+{get_cached_context()}
+"""
+    text, _ = get_ai_response(system_prompt, history, message)
+    return text
 
 
 @app.route("/api/timetable/upload", methods=["POST"])
@@ -819,6 +881,12 @@ def upload_timetable():
 
     try:
         text = None
+        message = (request.form.get('message') or '').strip()
+        try:
+            history = json.loads(request.form.get('history') or '[]')
+        except json.JSONDecodeError:
+            history = []
+        history = [m for m in history if isinstance(m, dict)] if isinstance(history, list) else []
 
         if 'pdf' in request.files:
             pdf_file = request.files['pdf']
@@ -839,26 +907,25 @@ def upload_timetable():
                 "error": "Please upload a text-based PDF or paste your timetable as text."
             }), 400
 
-        schedule = parse_timetable_text(text, get_venue_hints(db))  # CHANGED: passes known venues
+        schedule = parse_timetable_text(text, get_venue_hints(db))
 
         if not schedule or 'courses' not in schedule:
             return jsonify({
                 "success": False,
                 "error": "Could not parse timetable. Try pasting it as plain text instead."
             }), 400
-        
-        # CHANGED: this used to be ~25 lines of inline day-mapping + insert
-        # logic duplicated here. It now calls the shared helper above (added
-        # so the new inline chat-timetable feature can reuse the exact same
-        # rules instead of a second, possibly-drifting copy).
+
+        # Store the parsed courses for this session
         inserted_count, skipped_courses = store_parsed_schedule(
             schedule, session_id, db, clear_mode="all"
         )
 
-        # Calculate energy insights
         insights = calculate_energy_between_classes(db, session_id)
-        db.close()
-        
+
+        reply = None
+        if message:
+            reply = build_timetable_reply(message, schedule['courses'], len(skipped_courses), history)
+
         return jsonify({
             "success": True,
             "courses_extracted": inserted_count,
@@ -866,19 +933,22 @@ def upload_timetable():
             "skipped_courses": skipped_courses,
             "courses": schedule['courses'],
             "energy_insights": insights,
+            "reply": reply,
             "message": (
                 f"Extracted {inserted_count} courses"
                 + (f" ({len(skipped_courses)} couldn't be parsed)" if skipped_courses else "")
             )
         })
-    
+
     except Exception as e:
-        db.close()
         print(f"Upload error: {str(e)}")
         return jsonify({
             "success": False,
             "error": str(e)
         }), 500
+
+    finally:
+        db.close()
 
 
 @app.route("/api/timetable/get", methods=["GET"])
@@ -886,53 +956,140 @@ def get_user_timetable():
     """Retrieve user's stored timetable and energy insights."""
     session_id = get_session_id()
     db = get_db()
-    
+
     try:
         timetables = db.execute("""
-            SELECT * FROM timetables 
+            SELECT * FROM timetables
             WHERE session_id = ?
             ORDER BY day_of_week, start_time
         """, (session_id,)).fetchall()
-        
+
         if not timetables:
-            db.close()
             return jsonify({"courses": [], "insights": []})
-        
-        courses = [dict(t) for t in timetables]
-        insights = calculate_energy_between_classes(db, session_id)
-        
-        db.close()
-        
+
         return jsonify({
-            "courses": courses,
-            "insights": insights
+            "courses": [dict(t) for t in timetables],
+            "insights": calculate_energy_between_classes(db, session_id)
         })
-    
+
     except Exception as e:
-        db.close()
         print(f"Get timetable error: {str(e)}")
         return jsonify({"error": str(e)}), 500
 
-GEMINI_TOOLS = types.Tool(function_declarations=[
-    types.FunctionDeclaration(
-        name="find_nearby_spaces",
-        description="Find campus buildings or spaces near a given location, within a radius",
-        parameters=types.Schema(
-            type="OBJECT",
-            properties={
-                "lat": types.Schema(type="NUMBER", description="User latitude"),
-                "lng": types.Schema(type="NUMBER", description="User longitude"),
-                "radius": types.Schema(type="NUMBER", description="Search radius in meters, default 300"),
-            },
-            required=["lat", "lng"],
-        ),
-    )
-])
- 
-# Same tool, in the OpenAI-style format that Groq expects
-GROQ_TOOLS = [{
-    "type": "function",
-    "function": {
+    finally:
+        db.close()
+
+
+# Space availability and nearby search (used by the AI tools)
+TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_slot(date, start_time, end_time):
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return "date must be in YYYY-MM-DD format"
+    if not (TIME_PATTERN.match(start_time or "") and TIME_PATTERN.match(end_time or "")):
+        return "start_time and end_time must be in 24-hour HH:MM format"
+    if end_time <= start_time:
+        return "end_time must be later than start_time"
+    return None
+
+
+def _find_spaces(db, name):
+    term = f"%{(name or '').strip().lower()}%"
+    rows = db.execute("""
+        SELECT s.id, s.name, s.short_code, s.space_type, s.capacity, s.floor, b.name AS building_name
+        FROM spaces s JOIN buildings b ON b.id = s.building_id
+        WHERE LOWER(s.name) LIKE ? OR LOWER(COALESCE(s.short_code, '')) LIKE ?
+        ORDER BY s.name
+        LIMIT 5
+    """, (term, term)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def check_space_availability(db, space_name, date, start_time, end_time):
+    """Checks one named space for a date and time window using the same overlap rule as the booking form."""
+    error = _validate_slot(date, start_time, end_time)
+    if error:
+        return {"error": error}
+
+    matches = _find_spaces(db, space_name)
+    if not matches:
+        return {"found": False, "message": f"No space matching '{space_name}' was found."}
+    if len(matches) > 1:
+        return {"found": False, "ambiguous": True, "matches": [m["name"] for m in matches]}
+
+    space = matches[0]
+    conflicts = db.execute("""
+        SELECT start_time, end_time, purpose FROM bookings
+        WHERE space_id = ? AND date = ? AND start_time < ? AND end_time > ?
+        ORDER BY start_time
+    """, (space["id"], date, end_time, start_time)).fetchall()
+    day_bookings = db.execute("""
+        SELECT start_time, end_time FROM bookings
+        WHERE space_id = ? AND date = ?
+        ORDER BY start_time
+    """, (space["id"], date)).fetchall()
+
+    return {
+        "found": True,
+        "space": space["name"],
+        "building": space["building_name"],
+        "capacity": space["capacity"],
+        "date": date,
+        "requested": f"{start_time}-{end_time}",
+        "available": not conflicts,
+        "conflicts": [dict(c) for c in conflicts],
+        "booked_that_day": [f"{b['start_time']}-{b['end_time']}" for b in day_bookings],
+    }
+
+
+def find_available_spaces(db, date, start_time, end_time, space_type="", min_capacity=0):
+    """Lists spaces that are free for the whole requested window."""
+    error = _validate_slot(date, start_time, end_time)
+    if error:
+        return {"error": error}
+
+    rows = db.execute("""
+        SELECT s.name, s.short_code, s.space_type, s.capacity, s.floor, b.name AS building_name
+        FROM spaces s JOIN buildings b ON b.id = s.building_id
+        WHERE (? = '' OR s.space_type = ?)
+          AND COALESCE(s.capacity, 0) >= ?
+          AND NOT EXISTS (
+              SELECT 1 FROM bookings bk
+              WHERE bk.space_id = s.id AND bk.date = ?
+                AND bk.start_time < ? AND bk.end_time > ?
+          )
+        ORDER BY s.capacity DESC
+        LIMIT 8
+    """, (space_type or "", space_type or "", min_capacity or 0, date, end_time, start_time)).fetchall()
+    return {"date": date, "requested": f"{start_time}-{end_time}", "available_spaces": [dict(r) for r in rows]}
+
+
+def find_nearby_spaces(db, lat, lng, radius=300, type_filter=""):
+    """Spaces within `radius` meters of a point, nearest first."""
+    query = """
+        SELECT s.*, b.name as building_name, b.latitude, b.longitude
+        FROM spaces s JOIN buildings b ON b.id = s.building_id
+    """
+    if type_filter:
+        spaces = [dict(s) for s in db.execute(query + " WHERE s.space_type=?", (type_filter,)).fetchall()]
+    else:
+        spaces = [dict(s) for s in db.execute(query).fetchall()]
+
+    for s in spaces:
+        s["distance_meters"] = round(haversine_distance(lat, lng, s["latitude"], s["longitude"]))
+
+    nearby = [s for s in spaces if s["distance_meters"] <= radius]
+    nearby.sort(key=lambda x: x["distance_meters"])
+    return nearby
+
+
+# AI tools (function calling)
+# One definition per tool; the Gemini and Groq formats are both generated from it.
+TOOL_SPECS = [
+    {
         "name": "find_nearby_spaces",
         "description": "Find campus buildings or spaces near a given location, within a radius",
         "parameters": {
@@ -945,21 +1102,100 @@ GROQ_TOOLS = [{
             "required": ["lat", "lng"],
         },
     },
-}]
- 
- 
-def _run_nearby_tool(args):
-    """Runs find_nearby_spaces with its own DB connection (safe inside worker threads)."""
-    clean = {k: args[k] for k in ("lat", "lng", "radius") if args.get(k) is not None}
-    if "lat" not in clean or "lng" not in clean:
-        return []
+    {
+        "name": "check_space_availability",
+        "description": (
+            "Check whether one named lecture hall, theatre, lab or other space is free "
+            "for a date and time window. Use this whenever the user asks if a specific hall is free or booked."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "space_name": {"type": "string", "description": "Name or short code of the space, e.g. 'TLT A'"},
+                "date": {"type": "string", "description": "Date as YYYY-MM-DD"},
+                "start_time": {"type": "string", "description": "Start time, 24-hour HH:MM"},
+                "end_time": {"type": "string", "description": "End time, 24-hour HH:MM"},
+            },
+            "required": ["space_name", "date", "start_time", "end_time"],
+        },
+    },
+    {
+        "name": "find_available_spaces",
+        "description": (
+            "List spaces that are free for a date and time window. Use this when the user asks "
+            "which halls are free, or needs a space for a given time."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "Date as YYYY-MM-DD"},
+                "start_time": {"type": "string", "description": "Start time, 24-hour HH:MM"},
+                "end_time": {"type": "string", "description": "End time, 24-hour HH:MM"},
+                "space_type": {
+                    "type": "string",
+                    "description": "Optional filter",
+                    "enum": ["lecture_hall", "theatre", "lab", "library"],
+                },
+                "min_capacity": {"type": "number", "description": "Optional minimum seats needed"},
+            },
+            "required": ["date", "start_time", "end_time"],
+        },
+    },
+]
+
+
+def _to_gemini_schema(spec):
+    return types.Schema(
+        type=spec["type"].upper(),
+        description=spec.get("description"),
+        properties={k: _to_gemini_schema(v) for k, v in spec["properties"].items()} if "properties" in spec else None,
+        required=spec.get("required"),
+        enum=spec.get("enum"),
+    )
+
+
+GEMINI_TOOLS = types.Tool(function_declarations=[
+    types.FunctionDeclaration(
+        name=spec["name"],
+        description=spec["description"],
+        parameters=_to_gemini_schema(spec["parameters"]),
+    )
+    for spec in TOOL_SPECS
+])
+
+GROQ_TOOLS = [{"type": "function", "function": spec} for spec in TOOL_SPECS]
+
+
+TOOL_HANDLERS = {
+    "find_nearby_spaces": lambda db, a: (
+        find_nearby_spaces(db, **{k: a[k] for k in ("lat", "lng", "radius") if a.get(k) is not None})
+        if a.get("lat") is not None and a.get("lng") is not None else []
+    ),
+    "check_space_availability": lambda db, a: check_space_availability(
+        db, a.get("space_name", ""), a.get("date", ""), a.get("start_time", ""), a.get("end_time", "")
+    ),
+    "find_available_spaces": lambda db, a: find_available_spaces(
+        db, a.get("date", ""), a.get("start_time", ""), a.get("end_time", ""),
+        a.get("space_type", ""), a.get("min_capacity", 0)
+    ),
+}
+
+
+def run_tool(name, args):
+    """Runs one tool with its own DB connection (safe inside worker threads)."""
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        return {"error": f"Unknown tool: {name}"}
     db = get_db()
     try:
-        return find_nearby_spaces(db, **clean)
+        return handler(db, args)
+    except Exception as e:
+        return {"error": str(e)}
     finally:
         db.close()
- 
- 
+
+
+# AI model calls: Gemini -> Groq
 def ask_gemini(system_prompt, history, query):
     """Primary model. Returns reply text; raises on any failure."""
     contents = []
@@ -967,58 +1203,60 @@ def ask_gemini(system_prompt, history, query):
         role = "user" if msg.get("role") == "user" else "model"
         contents.append(types.Content(role=role, parts=[types.Part(text=msg.get("text", ""))]))
     contents.append(types.Content(role="user", parts=[types.Part(text=query)]))
- 
+
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         tools=[GEMINI_TOOLS],
         thinking_config=types.ThinkingConfig(thinking_level="low"),
     )
- 
+
     response = _gemini_client.models.generate_content(
         model=GEMINI_MODEL, config=config, contents=contents
     )
- 
-    part = response.candidates[0].content.parts[0]
-    if part.function_call:
-        fn_name = part.function_call.name
-        fn_args = dict(part.function_call.args)
-        result_data = _run_nearby_tool(fn_args) if fn_name == "find_nearby_spaces" else []
- 
+
+    parts = response.candidates[0].content.parts
+    calls = [p.function_call for p in parts if p.function_call]
+    if calls:
         contents.append(response.candidates[0].content)
         contents.append(types.Content(
             role="user",
-            parts=[types.Part.from_function_response(
-                name=fn_name, response={"result": result_data}
-            )],
+            parts=[
+                types.Part.from_function_response(
+                    name=call.name,
+                    response={"result": run_tool(call.name, dict(call.args))}
+                )
+                for call in calls
+            ],
         ))
         response = _gemini_client.models.generate_content(
             model=GEMINI_MODEL, config=config, contents=contents
         )
- 
+
     return (response.text or "").strip()
- 
- 
+
+
 def ask_groq(system_prompt, history, query):
     """Second fallback. Returns reply text; raises on any failure."""
     if _groq_client is None:
         raise RuntimeError("GROQ_API_KEY is not set")
- 
+
     messages = [{"role": "system", "content": system_prompt}]
     for msg in history[-6:]:
         role = "user" if msg.get("role") == "user" else "assistant"
         messages.append({"role": role, "content": msg.get("text", "")})
     messages.append({"role": "user", "content": query})
- 
+
     resp = _groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=messages,
         tools=GROQ_TOOLS,
         tool_choice="auto",
         temperature=0.6,
-        max_tokens=400,
+        max_tokens=1024,
+        extra_body={"reasoning_effort": "low"},
     )
     msg = resp.choices[0].message
- 
+
     if msg.tool_calls:
         messages.append({
             "role": "assistant",
@@ -1034,30 +1272,31 @@ def ask_groq(system_prompt, history, query):
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = _run_nearby_tool(args) if tc.function.name == "find_nearby_spaces" else []
+            result = run_tool(tc.function.name, args)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
                 "content": json.dumps(result),
             })
- 
+
         resp = _groq_client.chat.completions.create(
             model=GROQ_MODEL,
             messages=messages,
             temperature=0.6,
-            max_tokens=400,
+            max_tokens=1024,
+            extra_body={"reasoning_effort": "low"},
         )
         msg = resp.choices[0].message
- 
+
     return (msg.content or "").strip()
- 
- 
+
+
 def get_ai_response(system_prompt, history, query):
     """
-    Tries Gemini (7s limit) -> Groq. Returns (text, provider),
+    Tries Gemini (with a timeout) -> Groq. Returns (text, provider),
     or (None, None) if both fail so the caller can use offline mode.
     """
-    # 1) Gemini, with a hard 7-second limit
+    # 1) Gemini, with a request timeout
     future = _llm_pool.submit(ask_gemini, system_prompt, history, query)
     try:
         text = future.result(timeout=GEMINI_TIMEOUT_SECONDS)
@@ -1068,7 +1307,7 @@ def get_ai_response(system_prompt, history, query):
         print(f"Gemini took longer than {GEMINI_TIMEOUT_SECONDS}s, trying Groq")
     except Exception as e:
         print(f"Gemini error: {e}, trying Groq")
- 
+
     # 2) Groq
     try:
         text = ask_groq(system_prompt, history, query)
@@ -1077,14 +1316,12 @@ def get_ai_response(system_prompt, history, query):
         print("Groq returned an empty response, going offline")
     except Exception as e:
         print(f"Groq error: {e}, going offline")
- 
+
     # 3) Caller falls back to keyword-based offline mode
     return None, None
- 
 
-# ---------------------------------------------------------------------------
-# Chat Routes
-# ---------------------------------------------------------------------------
+
+# Chat routes
 @app.route("/api/chat", methods=["POST"])
 def chat():
     if not check_rate_limit("chat"):
@@ -1123,67 +1360,28 @@ def chat():
             "error_detail": str(e)
         }), 500
 
-_campus_context_cache = None
-_campus_context_dirty = True  # set True whenever buildings/offices/spaces change
 
-def get_cached_context():
-    global _campus_context_cache, _campus_context_dirty
-    if _campus_context_dirty or _campus_context_cache is None:
-        db = get_db()
-        buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
-        offices   = [dict(o) for o in db.execute("SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id").fetchall()]
-        spaces    = [dict(s) for s in db.execute("SELECT s.*, b.name as building_name FROM spaces s LEFT JOIN buildings b ON s.building_id=b.id").fetchall()]
-        routes    = [dict(r) for r in db.execute("SELECT d.*, f.name as from_name, t.name as to_name FROM directions d JOIN buildings f ON f.id=d.from_building_id JOIN buildings t ON t.id=d.to_building_id").fetchall()]
+@app.route("/api/chat/feedback", methods=["POST"])
+def submit_feedback():
+    """Stores a person's thumbs up/down rating of a chat reply."""
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        db.execute(
+            "INSERT INTO query_feedback (query, response, user_rating, was_helpful) VALUES (?, ?, ?, ?)",
+            (data.get("query"), data.get("response"), data.get("rating"), data.get("was_helpful")),
+        )
+        db.commit()
+        return jsonify({"feedback_recorded": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    finally:
         db.close()
-        _campus_context_cache = get_compressed_context(buildings, offices, spaces, routes)
-        _campus_context_dirty = False
-    return _campus_context_cache
 
 
-# ---------------------------------------------------------------------------
-# Template cache — stores normalized query -> response, so a question we've
-# already answered once can be reused instantly instead of hitting Gemini/Groq
-# again. Anything location-, weather-, or session-specific is deliberately
-# NEVER baked into what gets stored here — see enrich_with_dynamic_info().
-# ---------------------------------------------------------------------------
-def substitute_placeholders(response_text, replacements, db):
-    """Replace {placeholder} instances in a response with known entity names,
-    and strip any that couldn't be filled so we never show literal '{building}'."""
-    if not response_text:
-        return response_text
-
-    for entity_type, entity_name in replacements.items():
-        placeholder = f"{{{entity_type}}}"
-        response_text = re.sub(re.escape(placeholder), entity_name, response_text, flags=re.IGNORECASE)
-
-    response_text = re.sub(r'\{[a-z_]+\}', '', response_text, flags=re.IGNORECASE)
-    response_text = re.sub(r'\s+', ' ', response_text).strip()
-    return response_text
-
-
-WALK_METERS_PER_MINUTE = 80  # matches the convention used by the A* / plan-my-day routes
-
-
-def haversine_distance(lat1, lon1, lat2, lon2):
-    """Great-circle distance in meters between two lat/lng points."""
-    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
-    dlat = lat2 - lat1
-    dlon = lon2 - lon1
-    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-    return 6371000 * 2 * math.asin(math.sqrt(a))
-
-
-def get_compass_direction(lat1, lon1, lat2, lon2):
-    """8-point compass direction from point 1 to point 2 (e.g. 'northeast')."""
-    dlat = lat2 - lat1
-    dlon = (lon2 - lon1) * math.cos(math.radians(lat1))
-    angle = math.degrees(math.atan2(dlon, dlat)) % 360
-    directions = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']
-    return directions[round(angle / 45) % 8]
-
-
+# Chat pipeline helpers
 def get_nearby_buildings(building, db, max_distance=150, limit=2):
-    """Buildings within max_distance meters of `building`, closest first. Static — safe to cache."""
+    """Buildings within max_distance meters of `building`, closest first."""
     rows = db.execute("SELECT * FROM buildings WHERE id != ?", (building['id'],)).fetchall()
     nearby = []
     for row in rows:
@@ -1198,51 +1396,21 @@ def get_nearby_buildings(building, db, max_distance=150, limit=2):
 
 
 def get_building_offices(building_id, db):
-    """Offices with a usable phone/contact in this building. Static — safe to cache."""
+    """Offices with a usable phone/contact in this building."""
     return [dict(o) for o in db.execute(
         "SELECT * FROM offices WHERE building_id=? AND contact IS NOT NULL AND TRIM(contact) != ''",
         (building_id,)
     ).fetchall()]
 
 
-def resolve_building_for_entity(entity_name, db):
-    """Given a matched entity name (building, space, or office), return its parent building dict."""
-    if not entity_name:
-        return None
-    name_lower = entity_name.lower().strip()
-
-    b = db.execute(
-        "SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=?",
-        (name_lower, name_lower)
-    ).fetchone()
-    if b:
-        return dict(b)
-
-    s = db.execute(
-        "SELECT building_id FROM spaces WHERE LOWER(name)=? OR LOWER(short_code)=?",
-        (name_lower, name_lower)
-    ).fetchone()
-    if s and s['building_id']:
-        b = db.execute("SELECT * FROM buildings WHERE id=?", (s['building_id'],)).fetchone()
-        if b:
-            return dict(b)
-
-    o = db.execute("SELECT building_id FROM offices WHERE LOWER(name)=?", (name_lower,)).fetchone()
-    if o and o['building_id']:
-        b = db.execute("SELECT * FROM buildings WHERE id=?", (o['building_id'],)).fetchone()
-        if b:
-            return dict(b)
-
-    return None
-
-
-def find_building_for_response(response_text, query, replacements, db):
+def find_building_for_response(response_text, query, db):
     """Best-effort lookup of which building a generated response/query is about (for the map buttons)."""
     query_lower = query.lower()
+    response_lower = response_text.lower()
 
     buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
     for b in buildings:
-        if b["name"].lower() in response_text.lower():
+        if b["name"].lower() in response_lower:
             return b
 
     space = db.execute(
@@ -1263,21 +1431,13 @@ def find_building_for_response(response_text, query, replacements, db):
         if b:
             return dict(b)
 
-    if replacements:
-        entity_name = list(replacements.values())[0]
-        b = db.execute("SELECT * FROM buildings WHERE LOWER(name) LIKE ?", (f"%{entity_name.lower()}%",)).fetchone()
-        if b:
-            return dict(b)
-
     return None
 
 
 def enrich_with_dynamic_info(response_text, matched_building, user_lat, user_lng, weather_str):
     """
-    Append request-specific, time-specific info (the asker's live distance + the
-    current weather already fetched client-side) to an otherwise-static response.
-    Called ONCE, right before a response is returned — never before it's stored
-    in query_responses, so cached templates themselves never go stale.
+    Appends request-specific info (the asker's live distance and the current
+    weather already fetched client-side) to a database-built response.
     """
     if not matched_building:
         return response_text
@@ -1287,7 +1447,7 @@ def enrich_with_dynamic_info(response_text, matched_building, user_lat, user_lng
     if user_lat is not None and user_lng is not None:
         try:
             dist_m = haversine_distance(float(user_lat), float(user_lng),
-                                         matched_building['latitude'], matched_building['longitude'])
+                                        matched_building['latitude'], matched_building['longitude'])
             if dist_m < 25:
                 extra.append("You're right there.")
             else:
@@ -1304,142 +1464,10 @@ def enrich_with_dynamic_info(response_text, matched_building, user_lat, user_lng
     return response_text
 
 
-def normalize_query(query):
-    """Normalize a query by replacing known entity names with placeholders, so
-    'where is CSC theatre' and 'where is the library' can share the SAME cache
-    key shape ('where is [building]') while still resolving to the right entity."""
-    query_clean = re.sub(r'[?!.,;]', '', query).strip()
-    query_lower = query_clean.lower()
-    normalized = query_lower
-    replacements = {}
-
-    db = get_db()
-    buildings = db.execute("SELECT name, short_name FROM buildings").fetchall()
-    offices = db.execute("SELECT name FROM offices").fetchall()
-    spaces = db.execute("SELECT name, short_code FROM spaces").fetchall()
-    db.close()
-
-    for b in buildings:
-        candidates = [b["name"]] + ([b["short_name"]] if b["short_name"] else [])
-        # Try the longest candidate first so "mathematics department" wins over
-        # a shorter partial match if both happen to appear.
-        for candidate in sorted(candidates, key=len, reverse=True):
-            if candidate.lower() in normalized:
-                replacements["building"] = b["name"]  # always store the canonical full name
-                normalized = normalized.replace(candidate.lower(), "[building]")
-                break
-        if "building" in replacements:
-            break
-
-    for o in offices:
-        if o["name"].lower() in normalized:
-            replacements["office"] = o["name"]
-            normalized = normalized.replace(o["name"].lower(), "[office]")
-            break
-
-    for s in spaces:
-        candidates = [s["name"]] + ([s["short_code"]] if s["short_code"] else [])
-        for candidate in sorted(candidates, key=len, reverse=True):
-            if candidate.lower() in normalized:
-                replacements["space"] = s["name"]
-                normalized = normalized.replace(candidate.lower(), "[space]")
-                break
-        if "space" in replacements:
-            break
-
-    normalized = " ".join(normalized.split())
-    return normalized, replacements
-
-
-def get_cached_response(normalized_query, replacements, db):
-    """Check if this normalized query has been answered before. Returns None
-    (a cache miss) if the stored template needs a placeholder this query can't
-    fill — better to fall through to the next tier than show literal '{building}'."""
-    row = db.execute(
-        "SELECT id, response_template, hits, entity_type FROM query_responses WHERE normalized_query=?",
-        (normalized_query,)
-    ).fetchone()
-
-    if not row:
-        return None
-
-    final_response = row["response_template"]
-    matched_entity = None
-
-    for entity_type, entity_name in replacements.items():
-        placeholder = f"{{{entity_type}}}"
-        if placeholder.lower() in final_response.lower():
-            final_response = re.sub(re.escape(placeholder), entity_name, final_response, flags=re.IGNORECASE)
-            matched_entity = {"type": entity_type, "name": entity_name}
-
-    # Safety net: never hand back text with an unresolved {placeholder} in it.
-    if re.search(r'\{[a-z_]+\}', final_response, re.IGNORECASE):
-        return None
-
-    db.execute(
-        "UPDATE query_responses SET hits=hits+1, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (row["id"],)
-    )
-    db.commit()
-
-    return final_response, matched_entity
-
-
-def store_response(normalized_query, response_text, entity_type, db, extracted_entity=None):
-    """Store an LLM response as a reusable template (only fires the first time
-    a given normalized query is seen — existing templates are never overwritten
-    here; use the CLI's `edit` command for that).
-
-    Deliberately does NOT store anything when extracted_entity is empty: if
-    normalize_query() couldn't recognize the entity in the QUERY, it will fail
-    to recognize it again on every future lookup too, which would leave any
-    {placeholder} we insert permanently unfillable. Skipping the store in that
-    case means we just re-ask the LLM next time instead of ever serving broken
-    text — get_cached_response()'s own guard would also catch this, but it's
-    cheaper to never write the bad row in the first place."""
-    if not extracted_entity:
-        return
-
-    try:
-        template = response_text
-
-        # Strip anything weather-shaped before storing — weather changes, the
-        # cached template shouldn't freeze a snapshot of today's forecast.
-        weather_patterns = [
-            r"(?i)it'?s currently.*?out there\.?",
-            r"(?i)weather.*?(?=\.|$)",
-            r"(?i)it[\'s]* (?:raining|sunny|cloudy|cold|hot).*?(?=\.|$)",
-            r"(?i)bring an umbrella.*?(?=\.|$)",
-        ]
-        for pattern in weather_patterns:
-            template = re.sub(pattern, "", template).strip()
-
-        for key, value in extracted_entity.items():
-            template = re.sub(re.escape(value), f"{{{key}}}", template, flags=re.IGNORECASE)
-
-        existing = db.execute(
-            "SELECT id FROM query_responses WHERE normalized_query=?",
-            (normalized_query,)
-        ).fetchone()
-        if existing:
-            return
-
-        db.execute("""
-            INSERT INTO query_responses
-            (normalized_query, response_template, entity_type, gemini_version, hits)
-            VALUES (?, ?, ?, ?, 1)
-        """, (normalized_query, template, entity_type, GEMINI_MODEL))
-        db.commit()
-    except Exception as e:
-        print(f"Error storing response: {e}")
-
-
-# ---------------------------------------------------------------------------
 # Rule-based chatbot — answers common intents straight from the live DB,
-# with zero LLM cost/latency and no staleness risk (always reads fresh).
-# ---------------------------------------------------------------------------
+# with zero LLM cost or latency.
 class RuleBasedChatbot:
-    """Independent rule-based chatbot that generates responses from the database
+    """Rule-based chatbot that generates responses from the database
     without calling Gemini or Groq at all."""
 
     def __init__(self):
@@ -1624,10 +1652,8 @@ class RuleBasedChatbot:
         return response, resolved_building, False
 
 
-# ---------------------------------------------------------------------------
 # Deterministic request router — handles simple navigation/location intents
-# with plain regex + DB lookups, before ever reaching for an LLM.
-# ---------------------------------------------------------------------------
+# with plain regex and database lookups, before ever reaching for an LLM.
 class RequestRouter:
     def classify(self, query):
         q = (query or "").strip()
@@ -1683,14 +1709,15 @@ def get_location_lookup(db, place):
     return None
 
 
-def get_directions(origin, destination, db=None):
-    db = db or get_db()
+def find_route(origin, destination, db):
+    """Route between two named buildings: A* if a path exists, otherwise a straight-line estimate."""
     origin_name = (origin or "").strip().lower()
     destination_name = (destination or "").strip().lower()
     origin_row = db.execute("SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=? LIMIT 1", (origin_name, origin_name)).fetchone()
     dest_row = db.execute("SELECT * FROM buildings WHERE LOWER(name)=? OR LOWER(short_name)=? LIMIT 1", (destination_name, destination_name)).fetchone()
     if not origin_row or not dest_row:
         return None
+
     result = astar(db, origin_row["id"], dest_row["id"])
     if result:
         return {
@@ -1698,17 +1725,14 @@ def get_directions(origin, destination, db=None):
             "method": "astar",
             "instruction": f"Walk from {origin_row['name']} to {dest_row['name']} via the highlighted route.",
         }
+
     distance_m = round(haversine_distance(origin_row['latitude'], origin_row['longitude'], dest_row['latitude'], dest_row['longitude']))
     return {
         "origin": dict(origin_row), "destination": dict(dest_row),
-        "path": {"waypoints": [], "distance_meters": distance_m, "walk_minutes": max(1, round(distance_m / 80))},
+        "path": {"waypoints": [], "distance_meters": distance_m, "walk_minutes": max(1, round(distance_m / WALK_METERS_PER_MINUTE))},
         "method": "straight_line",
         "instruction": f"Head from {origin_row['name']} to {dest_row['name']}. Approximate walking distance is {distance_m}m.",
     }
-
-
-def find_route(origin, destination, db=None):
-    return get_directions(origin, destination, db=db)
 
 
 def build_route_response(route):
@@ -1716,85 +1740,52 @@ def build_route_response(route):
         return "I couldn't find that route from the campus map."
     path = route.get("path") or {}
     dist = path.get("distance_meters") or 0
-    minutes = path.get("walk_minutes") or max(1, round(dist / 80))
+    minutes = path.get("walk_minutes") or max(1, round(dist / WALK_METERS_PER_MINUTE))
     return f"From {route['origin']['name']} to {route['destination']['name']}: {route['instruction']} Approximate route length: {dist}m, about {minutes} minutes on foot."
 
 
-# ---------------------------------------------------------------------------
-# Central chat pipeline: cache -> rule-based -> deterministic router -> LLM -> offline
-# ---------------------------------------------------------------------------
-# NEW (restored): the thumbs up/down buttons in the chat POST here. This route
-# existed in the playground copy but was left out of the merge, so ratings were
-# silently 404ing and never reached the query_feedback table.
-@app.route("/api/chat/feedback", methods=["POST"])
-def submit_feedback():
-    """Stores a person's 👍/👎 rating of a chat reply."""
-    data = request.get_json(silent=True) or {}
-    db = get_db()
-    try:
-        db.execute(
-            "INSERT INTO query_feedback (query, response, user_rating, was_helpful) VALUES (?, ?, ?, ?)",
-            (data.get("query"), data.get("response"), data.get("rating"), data.get("was_helpful")),
-        )
-        db.commit()
-        return jsonify({"feedback_recorded": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-    finally:
-        db.close()
-
-
+# Central chat pipeline: timetable -> rule-based -> deterministic router -> LLM -> offline
 def process_chat_request(query, history=None, lat=None, lng=None, weather=None, db=None):
     db_provided = db is not None
     db = db or get_db()
     history = history or []
-    normalized_query, replacements = normalize_query(query)
 
     response_text = None
     method = None
     matched_building = None
     skip_enrich = False  # LLM responses already have weather baked in via the system prompt
-    # NEW: set to a day_of_week index when this reply is a day plan that has a
-    # real walking route, so the frontend can show the same "Plan My Day" button
-    # it already shows after a timetable upload. None = no button.
+    # Day index for the Plan My Day button; None when no button applies
     plan_button_day = None
+    # Building ids for a Plan My Day button built from places typed in the message
+    plan_button_stops = None
 
     try:
-        # 0) NEW: lets someone type their courses straight into chat instead of
-        # using the separate timetable upload form, e.g.
-        #   "Monday CMP 441 – TLT A CMP 411 – FSCLR1 CMP 491 – TLT 2B"
-        # then either in the same message or a later one, "plan my day".
-        # This runs BEFORE the cache/rule-based/router/LLM tiers below because
-        # it has a side effect (saving to the timetables table) rather than
-        # just answering a question, and because a cheap regex check here is
-        # far cheaper than sending it to an LLM that has no way to save
-        # anything anyway.
+        # 0) Inline timetable handling: parse courses typed in chat, store them,
+        # and build the day plan when requested
         session_id = get_session_id()
         query_has_timetable = looks_like_inline_timetable(query)
         query_wants_plan = wants_plan_my_day(query)
 
-        # Where does the timetable text actually live? Either right here in
-        # the current message, or — if the person already pasted it earlier
-        # and is now just saying "plan my day" — in the recent chat history.
+        # Places named in this message ("from A to B, C and D") take priority over any saved timetable
+        listed = parse_listed_stops(query, db) if query_wants_plan and not query_has_timetable else None
+
+        # The timetable text is either in this message or in recent history
         timetable_text_to_parse = query if query_has_timetable else None
-        if timetable_text_to_parse is None and query_wants_plan:
+        if timetable_text_to_parse is None and query_wants_plan and not listed:
             for past_msg in reversed(history):
                 if past_msg.get("role") == "user" and looks_like_inline_timetable(past_msg.get("text", "")):
                     timetable_text_to_parse = past_msg.get("text", "")
                     break
 
         if timetable_text_to_parse:
-            # Reuses the SAME Gemini -> Groq fallback chain already built for
-            # /api/timetable/upload — no new parsing logic needed here.
-            schedule = parse_timetable_text(timetable_text_to_parse, get_venue_hints(db))  # CHANGED: passes known venues
+            # Shared Gemini to Groq parsing chain
+            schedule = parse_timetable_text(timetable_text_to_parse, get_venue_hints(db))
 
             if schedule and schedule.get("courses"):
-                # NEW: chat listings usually have no times — assume back-to-back
-                # slots in the order typed instead of rejecting every course.
+                # Assign placeholder times when none were given
                 schedule, times_assumed = fill_missing_times(schedule)
 
-                # "days_only": don't wipe a full week someone already
-                # uploaded earlier just because they mentioned one day in chat.
+                # Replace only the days present in this message
                 inserted_count, skipped = store_parsed_schedule(
                     schedule, session_id, db, clear_mode="days_only"
                 )
@@ -1807,67 +1798,62 @@ def process_chat_request(query, history=None, lat=None, lng=None, weather=None, 
                 plan_day = next(iter(days_seen)) if len(days_seen) == 1 else datetime.now().weekday()
 
                 if inserted_count == 0:
-                    # Times are no longer required (see fill_missing_times), so the
-                    # remaining reasons a course gets rejected are a missing/unclear
-                    # day or course code. Commas between entries help the parser
-                    # split them cleanly, so the example uses them.
+                    # Reached when no course had a usable day or course code
                     response_text = ("I couldn't make sense of those courses. Try putting the day first "
-                                      "and separating each class with a comma, like: "
-                                      "Monday: CMP 441 - TLT A, CMP 411 - FSCLR1, CMP 491 - TLT 2B")
+                                     "and separating each class with a comma, like: "
+                                     "Monday: CMP 441 - TLT A, CMP 411 - FSCLR1, CMP 491 - TLT 2B")
                     method = "inline_timetable_parse_failed"
                 elif query_wants_plan:
                     # They gave us data AND asked for the plan in the same go
-                    # (or this message's data is what "plan my day" referred to).
                     plan = build_day_plan(session_id, plan_day, db)
                     response_text = format_day_plan_as_chat_reply(plan, safe_day_name(plan_day), times_assumed)
                     method = "inline_timetable_plan"
                     if plan.get("route"):
-                        # CHANGED: a real route exists, so offer the Plan My Day button
-                        # (which sends people to the map with ALL stops highlighted)
-                        # instead of a View-on-Map button for just the first building.
+                        # A route exists, so offer the Plan My Day button
                         plan_button_day = plan_day
                     else:
-                        # Nothing to route (e.g. every class in one building): fall back
-                        # to pointing at the first stop's building, as before.
+                        # No route to build; point to the first stop's building instead
                         stops = plan.get("stops") or []
                         if stops and stops[0].get("building_id"):
                             row = db.execute("SELECT * FROM buildings WHERE id=?", (stops[0]["building_id"],)).fetchone()
                             matched_building = dict(row) if row else None
                 else:
-                    # Just saved for now — they haven't asked to plan yet.
+                    # Courses saved; no plan requested yet
                     day_label = DAY_NAMES[next(iter(days_seen))] if len(days_seen) == 1 else "your"
                     response_text = (f"Got it — I've saved {inserted_count} course(s) for {day_label}. "
-                                      + ("No times given, so I'll assume back-to-back classes in the order you listed. "
-                                         if times_assumed else "")
-                                      + "Just say \"plan my day\" whenever you want the walking route.")
+                                     + ("No times given, so I'll assume back-to-back classes in the order you listed. "
+                                        if times_assumed else "")
+                                     + "Just say \"plan my day\" whenever you want the walking route.")
                     method = "inline_timetable_saved"
                 skip_enrich = True  # this reply is already fully self-contained
-            elif query_has_timetable:
-                # Only apologize about parsing when THIS message was the one
-                # that looked like a timetable. If we were instead scanning
-                # history and found nothing usable, stay quiet here and let
-                # the "no inline data anywhere" branch below handle it.
-                response_text = ("I couldn't read that as a timetable — Gemini and Groq were both "
-                                  "unable to parse it. Try the Upload timetable button in the chat box instead.")
-                method = "inline_timetable_parse_failed"
+        elif query_has_timetable:
+            # Parsing failed for the current message
+            response_text = ("I couldn't read that as a timetable — Gemini and Groq were both "
+                                "unable to parse it. Try the Upload timetable button in the chat box instead.")
+            method = "inline_timetable_parse_failed"
+            skip_enrich = True
+        elif listed:
+        # The message names its own places
+            if len(listed["stop_ids"]) >= 2:
+                plan = build_stops_plan(listed["stop_ids"], db)
+                response_text = format_stops_plan_as_chat_reply(plan, listed["unmatched"])
+                plan_button_stops = listed["stop_ids"]
+                method = "listed_stops_plan"
                 skip_enrich = True
-
         elif query_wants_plan:
-            # "plan my day" with no timetable text anywhere in sight — fall
-            # back to building the plan from whatever's ALREADY stored, which
-            # makes this an alias for the existing "Plan My Day" button.
+            # No timetable text supplied; plan from the stored courses
             named_day = extract_named_day(query)
             plan_day = named_day if named_day is not None else datetime.now().weekday()
             plan = build_day_plan(session_id, plan_day, db)
 
             if plan.get("message") == "No classes found for that day.":
                 response_text = (f"You don't have any classes on file for {safe_day_name(plan_day)} yet. "
-                                  "You can use the Upload timetable button in the chat box, or just type your classes here "
-                                  "like \"Monday CMP 441 - TLT A\" and I'll use those.")
+                                 "You can use the Upload timetable button in the chat box, or just type your classes here "
+                                 "like \"Monday CMP 441 - TLT A\" and I'll use those.")
             else:
                 response_text = format_day_plan_as_chat_reply(plan, safe_day_name(plan_day))
                 if plan.get("route"):
-                    plan_button_day = plan_day  # same rule as above: real route -> Plan My Day button
+                    plan_button_day = plan_day
                 else:
                     stops = plan.get("stops") or []
                     if stops and stops[0].get("building_id"):
@@ -1876,31 +1862,20 @@ def process_chat_request(query, history=None, lat=None, lng=None, weather=None, 
             method = "plan_my_day_from_stored_data"
             skip_enrich = True
 
-        # 1) Cached template — instant, free, and never stale on the dynamic bits
-        if response_text is None:
-            cached_result = get_cached_response(normalized_query, replacements, db)
-            if cached_result:
-                response_text, matched_entity = cached_result
-                method = "database_template"
-                if matched_entity:
-                    matched_building = resolve_building_for_entity(matched_entity["name"], db)
-
-        # 2) Rule-based — reads the live DB directly, zero LLM cost
+        # 1) Rule-based — reads the live DB directly, zero LLM cost
         if response_text is None:
             try:
-                rule_bot = RuleBasedChatbot()
-                rule_response, rule_building, needs_llm = rule_bot.answer(query, db)
+                rule_response, rule_building, needs_llm = RuleBasedChatbot().answer(query, db)
                 if rule_response and not needs_llm:
-                    response_text = substitute_placeholders(rule_response, replacements, db)
+                    response_text = rule_response
                     method = "rule_based"
                     matched_building = rule_building
             except Exception as rule_err:
                 print(f"Rule-based chatbot error: {rule_err}")
 
-        # 3) Deterministic router — plain regex intent classification, no LLM
+        # 2) Deterministic router — plain regex intent classification, no LLM
         if response_text is None:
-            router = RequestRouter()
-            intent_data = router.classify(query)
+            intent_data = RequestRouter().classify(query)
             intent = intent_data.get("intent")
 
             if intent == "navigation":
@@ -1913,8 +1888,7 @@ def process_chat_request(query, history=None, lat=None, lng=None, weather=None, 
                 lookup = get_location_lookup(db, intent_data.get("place"))
                 if lookup:
                     entity = lookup.get("entity") or {}
-                    kind = lookup.get("kind")
-                    if kind == "building":
+                    if lookup.get("kind") == "building":
                         response_text = f"{entity.get('name')} is a {entity.get('category', 'campus building')} on campus."
                         matched_building = entity
                     else:
@@ -1923,7 +1897,7 @@ def process_chat_request(query, history=None, lat=None, lng=None, weather=None, 
                         matched_building = dict(building_row) if building_row else None
                     method = "deterministic_location_lookup"
 
-        # 4) LLM tier — Gemini, then Groq, using the existing get_ai_response()
+        # 3) LLM tier — Gemini, then Groq
         if response_text is None:
             context_text = get_cached_context()
             system_prompt = f"""You are the MOAUM Navigator assistant for Moses Orshio Adasu University (MOAUM), Makurdi, Benue State, Nigeria.
@@ -1942,6 +1916,8 @@ Rules:
 - If information might change, mention that politely.
 - You have access to weather forecasts mention them in the reply if asked or temperature is above average.
 - prompt users to use get directions feature on the map if they ask how to get somewhere.
+- When asked whether a hall or space is free, call check_space_availability or find_available_spaces. Never guess. Availability only reflects bookings made through the booking system, so say that, and point users to the booking page to reserve a space.
+- Today is {datetime.now():%A, %d %B %Y}. Use it to turn words like "today", "tomorrow" or "Friday" into YYYY-MM-DD dates for the availability tools.
 -IMPORTANT — venues are often abbreviated (e.g. "MCLT", "TLT A", "AUD I", "CHM LT").
 If the document includes a legend or key explaining these abbreviations (often near
 the end, e.g. "MCLT - Mathematics/Computer Science Lecture Theatre"), use it to
@@ -1961,12 +1937,9 @@ multiple courses for different levels, extract each as a separate entry.
                 response_text = llm_text
                 method = f"{provider}_api"
                 skip_enrich = True  # weather/location context was already given to the LLM directly
-                matched_building = find_building_for_response(response_text, query, replacements, db)
+                matched_building = find_building_for_response(response_text, query, db)
 
-                entity_type = list(replacements.keys())[0] if replacements else "general"
-                store_response(normalized_query, response_text, entity_type, db, replacements)
-
-        # 5) Offline — keyword fallback, only reached if cache/rules/router/LLM all miss
+        # 4) Offline — keyword fallback, only reached if every tier above misses
         if response_text is None:
             buildings = [dict(b) for b in db.execute("SELECT * FROM buildings").fetchall()]
             offices = [dict(o) for o in db.execute("SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id=b.id").fetchall()]
@@ -1987,30 +1960,18 @@ multiple courses for different levels, extract each as a separate entry.
             "redirect": matched_building is not None,
             "map_url": url_for("map_view", highlight=matched_building["id"]) if matched_building else None,
             "provider": method,
-            # NEW: day index (0=Mon..5=Sat) when the frontend should show a "Plan My Day"
-            # button for this reply, otherwise null.
+            # Day index (0=Mon..5=Sat) for the Plan My Day button, or null
             "plan_day": plan_button_day,
+            "plan_stops": plan_button_stops,
         }
     finally:
         if not db_provided:
             db.close()
 
 
-# NEW: shared matching helper for fallback_chatbot(), reusing the same
-# normalize_venue_key() already proven for venue parsing. Fixes two bugs at
-# once that the old per-loop checks (`b["name"].lower() in q or (b.get(...)
-# or "").lower() in q`) both had:
-#   1. A blank optional field (short_name, department) collapsed to "", and
-#      "" is a substring of EVERY string in Python -- so any building/office
-#      with that field unset matched every single query, flooding results
-#      with irrelevant entries.
-#   2. The check only tested "is the stored name inside the query", which
-#      only works for long queries typing the full name. A short query like
-#      "library" is never a substring of a longer stored name like "MOAUM
-#      Central Library", so the real match never fired at all.
-# min_len guards against a 1-2 character normalized field matching broadly,
-# and also means an empty field (normalized to "") can never match anything.
 def _fallback_text_matches(candidate, query_key, min_len=3):
+    """Case-insensitive match between a stored field and the query;
+    blank or very short fields never match."""
     key = normalize_venue_key(candidate)
     if not key or len(key) < min_len:
         return False
@@ -2019,13 +1980,13 @@ def _fallback_text_matches(candidate, query_key, min_len=3):
 
 def fallback_chatbot(query, buildings, offices, spaces):
     """
-    Keyword-based fallback when Gemini is unavailable.
+    Keyword-based fallback when no AI model is available.
     Handles the most common query types.
     """
     q = query.lower()
-    q_key = normalize_venue_key(query)  # NEW: normalized once, reused by all three loops below
+    q_key = normalize_venue_key(query)
     results = []
-    
+
     # Building lookup
     for b in buildings:
         if _fallback_text_matches(b["name"], q_key) or _fallback_text_matches(b.get("short_name"), q_key):
@@ -2038,7 +1999,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
                 "coords": f"{b['latitude']:.4f}, {b['longitude']:.4f}",
                 "id": b["id"]
             })
-    
+
     # Office lookup
     for o in offices:
         if _fallback_text_matches(o["name"], q_key) or _fallback_text_matches(o.get("department"), q_key):
@@ -2051,7 +2012,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
                 "contact": o.get("contact", ""),
                 "id": o.get("building_id")
             })
-    
+
     # Space lookup
     for s in spaces:
         if _fallback_text_matches(s["name"], q_key) or _fallback_text_matches(s["space_type"].replace("_", " "), q_key):
@@ -2064,12 +2025,11 @@ def fallback_chatbot(query, buildings, offices, spaces):
                 "capacity": s.get("capacity"),
                 "id": s.get("building_id")
             })
-    
+
     # Intent detection
     wants_directions = any(w in q for w in ["where", "how do i get", "directions", "find", "locate", "go to"])
     wants_hall = any(w in q for w in ["hall", "lecture", "study", "free room", "available"])
-    wants_office = any(w in q for w in ["office", "department", "hod", "dean", "contact"])
-    
+
     if not results:
         # Generic helpful response
         if wants_hall:
@@ -2078,7 +2038,7 @@ def fallback_chatbot(query, buildings, offices, spaces):
                 names = ", ".join(f"{h['name']} in {h.get('building_name','')}" for h in halls)
                 return f"Here are some study/lecture spaces on campus: {names}. Use the map to find them.", [h.get("building_id") for h in halls]
         return "I couldn't find specific information for that. Try searching using only the building name, or check the map directly.", []
-    
+
     # Build response from results
     if len(results) == 1:
         r = results[0]
@@ -2088,23 +2048,24 @@ def fallback_chatbot(query, buildings, offices, spaces):
                 response += " You can get directions to it using the directions panel."
         elif r["type"] == "office":
             response = f"{r['name']}"
-            if r["department"]: response += f" ({r['department']})"
+            if r["department"]:
+                response += f" ({r['department']})"
             response += f" is located in {r['building']}, Floor {r['floor']}."
-            if r["contact"]: response += f" Contact: {r['contact']}."
+            if r["contact"]:
+                response += f" Contact: {r['contact']}."
         elif r["type"] == "space":
             response = f"{r['name']} is a {r['space_type'].replace('_',' ')} in {r['building']}, Floor {r['floor']}."
-            if r["capacity"]: response += f" Capacity: {r['capacity']}."
+            if r["capacity"]:
+                response += f" Capacity: {r['capacity']}."
     else:
         names = ", ".join(r["name"] for r in results[:4])
         response = f"I found {len(results)} result(s): {names}. Tap on the map markers to see more details."
-    
+
     building_ids = list(set(r["id"] for r in results if r.get("id")))
     return response, building_ids
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
 
+# Pages
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -2117,6 +2078,24 @@ def map_view():
     db.close()
     highlight_id = request.args.get("highlight", type=int)
     return render_template("map.html", buildings=buildings, highlight_id=highlight_id)
+
+
+@app.route("/schedule", methods=["GET"])
+def schedule():
+    return render_template("schedule.html")
+
+
+@app.route('/ar')
+def ar_view():
+    return render_template('ar.html')
+
+
+@app.route('/ar/test')
+@admin_required
+def ar_test_view():
+    """Top-down simulator for the AR navigation logic (no camera or GPS needed)."""
+    return render_template('ar_test.html')
+
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -2131,10 +2110,12 @@ def admin_login():
         error = "Incorrect password. Please try again."
     return render_template("admin_login.html", error=error)
 
+
 @app.route("/admin/logout", methods=["POST", "GET"])
 def admin_logout():
     session.pop('admin_authenticated', None)
     return redirect(url_for('admin_login'))
+
 
 @app.route("/admin")
 @admin_required
@@ -2144,6 +2125,8 @@ def admin():
     db.close()
     return render_template("admin.html", buildings=buildings)
 
+
+# Buildings
 @app.route("/api/buildings", methods=["GET"])
 def api_buildings():
     db = get_db()
@@ -2155,6 +2138,8 @@ def api_buildings():
 @app.route("/api/buildings", methods=["POST"])
 @admin_required
 def api_add_building():
+    global _campus_context_dirty
+    _campus_context_dirty = True
     data = request.get_json()
     required = ["name", "latitude", "longitude"]
     if not all(k in data for k in required):
@@ -2185,6 +2170,8 @@ def api_add_building():
 @app.route("/api/buildings/<int:bid>", methods=["PUT"])
 @admin_required
 def api_update_building(bid):
+    global _campus_context_dirty
+    _campus_context_dirty = True
     data = request.get_json()
     db = get_db()
     existing = db.execute("SELECT * FROM buildings WHERE id=?", (bid,)).fetchone()
@@ -2205,6 +2192,8 @@ def api_update_building(bid):
 @app.route("/api/buildings/<int:bid>", methods=["DELETE"])
 @admin_required
 def api_delete_building(bid):
+    global _campus_context_dirty
+    _campus_context_dirty = True
     db = get_db()
     db.execute("DELETE FROM buildings WHERE id=?", (bid,))
     db.commit()
@@ -2212,23 +2201,23 @@ def api_delete_building(bid):
     return jsonify({"deleted": True})
 
 
+# Directions and multi-stop routes
 @app.route("/api/directions", methods=["GET"])
 def api_directions():
     from_id = request.args.get("from", type=int)
-    to_id   = request.args.get("to",   type=int)
+    to_id = request.args.get("to", type=int)
     if not from_id or not to_id:
         return jsonify({"error": "Provide from and to building IDs"}), 400
 
-    db  = get_db()
+    db = get_db()
     frm = db.execute("SELECT * FROM buildings WHERE id=?", (from_id,)).fetchone()
-    to  = db.execute("SELECT * FROM buildings WHERE id=?", (to_id,)).fetchone()
+    to = db.execute("SELECT * FROM buildings WHERE id=?", (to_id,)).fetchone()
 
     if not frm or not to:
         db.close()
         return jsonify({"error": "Building not found"}), 404
 
-    # ── Try A* first ──────────────────────────────────────────
-    # If nodes have been mapped for both buildings, use the smart path\
+    # Try A* first: works when path nodes are mapped for both buildings
     try:
         result = astar(db, from_id, to_id)
     except Exception as e:
@@ -2236,88 +2225,91 @@ def api_directions():
         result = None
 
     if result:
+        route_steps = build_turn_by_turn(result["waypoints"], to["name"], db, start_name=frm["name"])
         db.close()
         return jsonify({
-            "from":             dict(frm),
-            "to":               dict(to),
-            "waypoints":        result["waypoints"],
-            "distance_meters":  result["distance_meters"],
-            "walk_minutes":     result["walk_minutes"],
-            "instruction":      f"Follow the highlighted path from {frm['name']} to {to['name']}.",
-            "landmarks":        None,
-            "method":           "astar"  # so frontend knows it's a real path
+            "from": dict(frm),
+            "to": dict(to),
+            "waypoints": result["waypoints"],
+            "steps": route_steps,
+            "distance_meters": result["distance_meters"],
+            "walk_minutes": result["walk_minutes"],
+            "instruction": f"Follow the highlighted path from {frm['name']} to {to['name']}.",
+            "landmarks": None,
+            "method": "astar"  # so the frontend knows it's a real path
         })
 
-    # ── Fallback — straight line ───────────────────────────────
-    # Used when no path nodes are mapped yet
-    lat1, lon1 = math.radians(frm["latitude"]), math.radians(frm["longitude"])
-    lat2, lon2 = math.radians(to["latitude"]),  math.radians(to["longitude"])
-    dlat, dlon = lat2-lat1, lon2-lon1
-    a = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
-    distance_m = round(6371000 * 2 * math.asin(math.sqrt(a)))
-    walk_min   = round(distance_m / 80)
-    steps = round(distance_m * 1.4)
-    
+    # Fallback: straight line, used when no path nodes are mapped yet
+    distance_m = round(haversine_distance(frm["latitude"], frm["longitude"], to["latitude"], to["longitude"]))
+    walk_min = round(distance_m / WALK_METERS_PER_MINUTE)
 
+    route_steps = build_turn_by_turn(
+        [
+            {"lat": frm["latitude"], "lng": frm["longitude"]},
+            {"lat": to["latitude"], "lng": to["longitude"]}
+        ],
+        to["name"],
+        db,
+        start_name=frm["name"]
+    )
     db.close()
     return jsonify({
-        "from":            dict(frm),
-        "to":              dict(to),
-        "waypoints":       [],
+        "from": dict(frm),
+        "to": dict(to),
+        "waypoints": [],
+        "steps": route_steps,
         "distance_meters": distance_m,
-        "walk_minutes":    walk_min,
-        "instruction":     f"No mapped path found, use the sraight line as a guide. Head from {frm['name']} toward {to['name']}. Approximately {distance_m}m, {walk_min} minute walk.",
-        "landmarks":       None,
-        "method":          "straight_line"
+        "walk_minutes": walk_min,
+        "instruction": f"No mapped path found, use the straight line as a guide. Head from {frm['name']} toward {to['name']}. Approximately {distance_m}m, {walk_min} minute walk.",
+        "landmarks": None,
+        "method": "straight_line"
     })
 
 
 def chain_stops(db, stops):
+    """Routes through a list of building ids in order, one A* segment per consecutive pair."""
     segments = []
     total_distance = 0
     total_minutes = 0
     all_waypoints = []
-    
+
     for i in range(len(stops) - 1):
-        result = astar(db, stops[i], stops[i+1])
+        result = astar(db, stops[i], stops[i + 1])
         from_b = db.execute("SELECT * FROM buildings WHERE id=?", (stops[i],)).fetchone()
-        to_b   = db.execute("SELECT * FROM buildings WHERE id=?", (stops[i+1],)).fetchone()
-        
+        to_b = db.execute("SELECT * FROM buildings WHERE id=?", (stops[i + 1],)).fetchone()
+
         if result:
             segments.append({
                 "from": dict(from_b),
-                "to":   dict(to_b),
+                "to": dict(to_b),
                 "waypoints": result["waypoints"],
+                "steps": build_turn_by_turn(result["waypoints"], to_b["name"], db, start_name=from_b["name"]),
                 "distance_meters": result["distance_meters"],
                 "walk_minutes": result["walk_minutes"],
                 "method": "astar"
             })
             all_waypoints.extend(result["waypoints"])
             total_distance += result["distance_meters"]
-            total_minutes  += result["walk_minutes"]
+            total_minutes += result["walk_minutes"]
         else:
-            # straight line fallback
-            lat1 = math.radians(from_b["latitude"])
-            lon1 = math.radians(from_b["longitude"])
-            lat2 = math.radians(to_b["latitude"])
-            lon2 = math.radians(to_b["longitude"])
-            dlat, dlon = lat2-lat1, lon2-lon1
-            a = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
-            dist = round(6371000 * 2 * math.asin(math.sqrt(a)))
-            mins = round(dist / 80)
+            # Straight-line fallback
+            dist = round(haversine_distance(from_b["latitude"], from_b["longitude"], to_b["latitude"], to_b["longitude"]))
+            mins = round(dist / WALK_METERS_PER_MINUTE)
+            fallback_waypoints = [
+                {"lat": from_b["latitude"], "lng": from_b["longitude"]},
+                {"lat": to_b["latitude"], "lng": to_b["longitude"]}
+            ]
             segments.append({
                 "from": dict(from_b),
-                "to":   dict(to_b),
-                "waypoints": [
-                    {"lat": from_b["latitude"], "lng": from_b["longitude"]},
-                    {"lat": to_b["latitude"],   "lng": to_b["longitude"]}
-                ],
+                "to": dict(to_b),
+                "waypoints": fallback_waypoints,
+                "steps": build_turn_by_turn(fallback_waypoints, to_b["name"], db, start_name=from_b["name"]),
                 "distance_meters": dist,
                 "walk_minutes": mins,
                 "method": "straight_line"
             })
             total_distance += dist
-            total_minutes  += mins
+            total_minutes += mins
 
     return {
         "segments": segments,
@@ -2325,6 +2317,7 @@ def chain_stops(db, stops):
         "total_walk_minutes": total_minutes,
         "all_waypoints": all_waypoints
     }
+
 
 @app.route("/api/routes/multistop", methods=["POST"])
 def multistop_route():
@@ -2337,17 +2330,50 @@ def multistop_route():
     db.close()
     return jsonify(result)
 
-# CHANGED: the body of plan_my_day() below used to contain all of this logic
-# directly. It's now pulled into this standalone function so the inline
-# chat-timetable feature (in process_chat_request, further up the file) can
-# build the exact same day-plan without duplicating ~100 lines of route code,
-# and without needing an HTTP request/response cycle to get there.
-def build_day_plan(session_id, day, db):
+
+# Plan My Day
+def find_nearby_rest_point(db, building_id, excluded_building_ids, radius=300):
+    """Nearest 'facility' building within `radius` meters, excluding the given building ids."""
+    origin = db.execute(
+        "SELECT latitude, longitude FROM buildings WHERE id=?",
+        (building_id,)
+    ).fetchone()
+    if not origin:
+        return None
+
+    excluded_building_ids = set(excluded_building_ids)
+    candidates = db.execute("""
+        SELECT id, name, category, latitude, longitude
+        FROM buildings
+        WHERE LOWER(category) = 'facility'
+        ORDER BY id
+    """).fetchall()
+
+    nearest = None
+    for row in candidates:
+        if row["id"] in excluded_building_ids:
+            continue
+        distance = haversine_distance(
+            origin["latitude"], origin["longitude"],
+            row["latitude"], row["longitude"]
+        )
+        if distance > radius:
+            continue
+
+        candidate = dict(row)
+        candidate["distance_meters"] = round(distance)
+        if nearest is None or candidate["distance_meters"] < nearest["distance_meters"]:
+            nearest = candidate
+
+    return nearest
+
+
+def build_day_plan(session_id, day, db, include_rest_points=False):
     """
     Returns the same dict shape the /api/routes/plan-day endpoint returns:
     {day, stops, skipped, route, nearby_per_stop, breaks, total_steps,
      total_calories, message (only set when there's nothing to route)}.
-    Does NOT close `db` — that's the caller's responsibility, same as before.
+    Does NOT close `db` — that's the caller's responsibility.
     """
     classes = db.execute("""
         SELECT * FROM timetables
@@ -2364,16 +2390,15 @@ def build_day_plan(session_id, day, db):
         }
 
     resolved_classes = []
+    resolved_class_positions = []
     stop_ids = []
     skipped = []
 
-    for c in classes:
+    for class_position, c in enumerate(classes):
         c = dict(c)
         building_id = c["building_id"]
 
-        # NEW: rows saved earlier with no matched building get another try
-        # every time a plan is built. This rescues data stored before the
-        # matcher improved, and picks up venues an admin has added since.
+        # Retry venue matching for rows saved without a building
         if building_id is None and c.get("venue"):
             retry_id = get_building_id_from_venue(c["venue"], db)
             if retry_id is not None:
@@ -2386,15 +2411,59 @@ def build_day_plan(session_id, day, db):
             continue
 
         resolved_classes.append(c)
+        resolved_class_positions.append(class_position)
         if not stop_ids or stop_ids[-1] != building_id:
             stop_ids.append(building_id)
 
     distinct_buildings = len(set(stop_ids))
+    rest_points_by_pair = {}
+    rest_points = []
+    route_stop_ids = list(stop_ids)
+
+    if include_rest_points:
+        route_stop_ids = []
+        seen_rest_point_ids = set()
+
+        for i, current in enumerate(resolved_classes):
+            current_id = current["building_id"]
+            if not route_stop_ids or route_stop_ids[-1] != current_id:
+                route_stop_ids.append(current_id)
+
+            if i == len(resolved_classes) - 1:
+                continue
+            if resolved_class_positions[i + 1] != resolved_class_positions[i] + 1:
+                continue
+
+            nxt = resolved_classes[i + 1]
+            try:
+                curr_end = datetime.strptime(current["end_time"], "%H:%M")
+                next_start = datetime.strptime(nxt["start_time"], "%H:%M")
+                gap_minutes = int((next_start - curr_end).total_seconds() / 60)
+            except (ValueError, TypeError):
+                continue
+
+            if gap_minutes < 30:
+                continue
+
+            rest_point = find_nearby_rest_point(
+                db,
+                current_id,
+                {current_id, nxt["building_id"]}
+            )
+            if not rest_point:
+                continue
+
+            rest_points_by_pair[i] = rest_point
+            route_stop_ids.append(rest_point["id"])
+            if rest_point["id"] not in seen_rest_point_ids:
+                rest_points.append(rest_point)
+                seen_rest_point_ids.add(rest_point["id"])
+
+    effective_stop_ids = route_stop_ids if include_rest_points else stop_ids
 
     if len(stop_ids) < 2:
         if not resolved_classes:
-            # CHANGED: say WHICH venues failed, so it's clear what to fix
-            # instead of a generic "couldn't match" with no detail.
+            # List the venues that could not be matched
             unmatched = sorted({sk["venue"] for sk in skipped if sk.get("venue")})
             listed = f" ({', '.join(unmatched)})" if unmatched else ""
             message = f"Couldn't match those venues{listed} to a known location. An admin may need to add them."
@@ -2411,10 +2480,14 @@ def build_day_plan(session_id, day, db):
             "day": day, "stops": resolved_classes, "skipped": skipped, "route": None,
             "nearby_per_stop": [], "breaks": [],
             "total_steps": 0, "total_calories": 0,
+            "class_stop_ids": stop_ids,
+            "route_stop_ids": route_stop_ids,
+            "rest_points": rest_points,
+            "rest_point_ids": [point["id"] for point in rest_points],
             "message": message
         }
 
-    route = chain_stops(db, stop_ids)
+    route = chain_stops(db, effective_stop_ids)
 
     nearby_per_stop = []
     nearby_by_building = {}
@@ -2427,7 +2500,7 @@ def build_day_plan(session_id, day, db):
         nearby_per_stop.append(entry)
         nearby_by_building[bid] = entry
 
-    # ── Break detection: gaps of 60+ minutes between consecutive stops ──
+    # Break detection: gaps of 30+ minutes between consecutive classes
     breaks = []
     for i in range(len(resolved_classes) - 1):
         current = resolved_classes[i]
@@ -2439,19 +2512,22 @@ def build_day_plan(session_id, day, db):
         except (ValueError, TypeError):
             continue
 
-        if gap_minutes >= 60:
+        if gap_minutes >= 30:
             nearby_entry = nearby_by_building.get(current["building_id"])
             nearest_facility = None
             if nearby_entry and nearby_entry["facilities"]:
                 nearest_facility = nearby_entry["facilities"][0]
 
-            breaks.append({
+            break_info = {
                 "after_course": current["course_code"],
                 "gap_minutes": gap_minutes,
                 "building_id": current["building_id"],
                 "building_name": nearby_entry["building_name"] if nearby_entry else None,
                 "nearest_facility": nearest_facility
-            })
+            }
+            if include_rest_points:
+                break_info["rest_point"] = rest_points_by_pair.get(i)
+            breaks.append(break_info)
 
     total_steps = round(route["total_distance_meters"] / 0.762)
     total_calories = round(total_steps * 0.04)
@@ -2464,7 +2540,11 @@ def build_day_plan(session_id, day, db):
         "nearby_per_stop": nearby_per_stop,
         "breaks": breaks,
         "total_steps": total_steps,
-        "total_calories": total_calories
+        "total_calories": total_calories,
+        "class_stop_ids": stop_ids,
+        "route_stop_ids": route_stop_ids,
+        "rest_points": rest_points,
+        "rest_point_ids": [point["id"] for point in rest_points]
     }
 
 
@@ -2477,24 +2557,47 @@ def plan_my_day():
 
     db = get_db()
     try:
-        # CHANGED: this route is now a thin wrapper around build_day_plan()
-        plan = build_day_plan(session_id, day, db)
-        db.close()
+        plan = build_day_plan(session_id, day, db, include_rest_points=True)
         return jsonify(plan)
     except Exception as e:
-        db.close()
         print(f"Plan-day error: {e}")
         return jsonify({"error": str(e)}), 500
+    finally:
+        db.close()
 
+@app.route("/api/routes/plan-stops", methods=["GET"])
+def plan_stops():
+    """Plan My Day for an explicit list of building ids, e.g. ?stops=3,7,12."""
+    try:
+        stop_ids = [int(s) for s in request.args.get("stops", "").split(",") if s.strip()]
+    except ValueError:
+        return jsonify({"error": "stops must be a comma-separated list of building ids"}), 400
+    if not 2 <= len(stop_ids) <= 10:
+        return jsonify({"error": "Provide between 2 and 10 stops"}), 400
+
+    db = get_db()
+    try:
+        placeholders = ",".join("?" * len(set(stop_ids)))
+        found = db.execute(f"SELECT COUNT(*) FROM buildings WHERE id IN ({placeholders})", list(set(stop_ids))).fetchone()[0]
+        if found != len(set(stop_ids)):
+            return jsonify({"error": "One or more buildings were not found"}), 404
+        return jsonify(build_stops_plan(stop_ids, db))
+    except Exception as e:
+        print(f"Plan-stops error: {e}")
+        return jsonify({"error": str(e)}), 500
+    finally:
+        db.close()
+
+# Spaces and offices
 @app.route("/api/spaces/nearby", methods=["GET"])
 def spaces_nearby_route():
-    lat  = request.args.get("lat", type=float)
-    lng  = request.args.get("lng", type=float)
+    lat = request.args.get("lat", type=float)
+    lng = request.args.get("lng", type=float)
     type_filter = request.args.get("type", "")  # lecture_hall, lab, library etc
-    
+
     if not lat or not lng:
         return jsonify({"error": "lat and lng required"}), 400
-    
+
     db = get_db()
     query = """
         SELECT s.*, b.name as building_name, b.latitude, b.longitude
@@ -2505,35 +2608,13 @@ def spaces_nearby_route():
     else:
         spaces = [dict(s) for s in db.execute(query).fetchall()]
     db.close()
-    
+
     for s in spaces:
-        dlat = math.radians(s["latitude"] - lat)
-        dlng = math.radians(s["longitude"] - lng)
-        a = math.sin(dlat/2)**2 + math.cos(math.radians(lat)) * math.cos(math.radians(s["latitude"])) * math.sin(dlng/2)**2
-        s["distance_meters"] = round(6371000 * 2 * math.asin(math.sqrt(a)))
-    
+        s["distance_meters"] = round(haversine_distance(lat, lng, s["latitude"], s["longitude"]))
+
     spaces.sort(key=lambda x: x["distance_meters"])
     return jsonify(spaces[:10])  # nearest 10
 
-def find_nearby_spaces(db, lat, lng, radius=300, type_filter=""):
-    query = """
-        SELECT s.*, b.name as building_name, b.latitude, b.longitude
-        FROM spaces s JOIN buildings b ON b.id = s.building_id
-    """
-    if type_filter:
-        spaces = [dict(s) for s in db.execute(query + " WHERE s.space_type=?", (type_filter,)).fetchall()]
-    else:
-        spaces = [dict(s) for s in db.execute(query).fetchall()]
-
-    for s in spaces:
-        dlat = math.radians(s["latitude"] - lat)
-        dlng = math.radians(s["longitude"] - lng)
-        a = math.sin(dlat/2)**2 + math.cos(math.radians(lat)) * math.cos(math.radians(s["latitude"])) * math.sin(dlng/2)**2
-        s["distance_meters"] = round(6371000 * 2 * math.asin(math.sqrt(a)))
-
-    nearby = [s for s in spaces if s["distance_meters"] <= radius]
-    nearby.sort(key=lambda x: x["distance_meters"])
-    return nearby
 
 @app.route("/api/spaces", methods=["GET"])
 def api_spaces():
@@ -2551,161 +2632,6 @@ def api_spaces():
     db.close()
     return jsonify(spaces)
 
-
-@app.route("/api/offices", methods=["GET"])
-def api_offices():
-    building_id = request.args.get("building_id", type=int)
-    db = get_db()
-    if building_id:
-        offices = [dict(o) for o in db.execute(
-            "SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id = b.id WHERE o.building_id=?",
-            (building_id,)
-        ).fetchall()]
-    else:
-        offices = [dict(o) for o in db.execute(
-            "SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id"
-        ).fetchall()]
-    db.close()
-    return jsonify(offices)
-
-@app.route("/api/routes", methods=["GET"])
-def api_get_routes():
-    db = get_db()
-    routes = [dict(r) for r in db.execute("""
-        SELECT d.*, 
-               f.name as from_name, 
-               t.name as to_name
-        FROM directions d
-        JOIN buildings f ON f.id = d.from_building_id
-        JOIN buildings t ON t.id = d.to_building_id
-    """).fetchall()]
-    for route in routes:
-        route['waypoints'] = [dict(w) for w in db.execute("""
-            SELECT * FROM route_waypoints 
-            WHERE direction_id = ? 
-            ORDER BY sequence
-        """, (route['id'],)).fetchall()]
-    db.close()
-    return jsonify(routes)
-
-
-@app.route("/api/routes", methods=["POST"])
-@admin_required
-def api_add_route():
-    data = request.get_json()
-    required = ["from_building_id", "to_building_id", "waypoints"]
-    if not all(k in data for k in required):
-        return jsonify({"error": "from_building_id, to_building_id and waypoints are required"}), 400
-    try:
-        db = get_db()
-        # Delete existing route between same buildings if any
-        existing = db.execute("""
-            SELECT id FROM directions 
-            WHERE from_building_id=? AND to_building_id=?
-        """, (data["from_building_id"], data["to_building_id"])).fetchone()
-        if existing:
-            db.execute("DELETE FROM directions WHERE id=?", (existing["id"],))
-
-        cur = db.execute("""
-            INSERT INTO directions 
-                (from_building_id, to_building_id, instruction, distance_meters, walk_minutes, landmarks)
-            VALUES (?,?,?,?,?,?)
-        """, (
-            data["from_building_id"],
-            data["to_building_id"],
-            data.get("instruction", "Follow the marked footpath."),
-            data.get("distance_meters", 0),
-            data.get("walk_minutes", 0),
-            data.get("landmarks", ""),
-        ))
-        direction_id = cur.lastrowid
-
-        for i, wp in enumerate(data["waypoints"]):
-            db.execute("""
-                INSERT INTO route_waypoints (direction_id, sequence, latitude, longitude)
-                VALUES (?,?,?,?)
-            """, (direction_id, i, wp["lat"], wp["lng"]))
-
-        db.commit()
-        db.close()
-        return jsonify({"success": True, "id": direction_id}), 201
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/routes/<int:rid>", methods=["DELETE"])
-@admin_required
-def api_delete_route(rid):
-    db = get_db()
-    db.execute("DELETE FROM directions WHERE id=?", (rid,))
-    db.commit()
-    db.close()
-    return jsonify({"deleted": True})
-
-# ---------------------------------------------------------------------------
-# Offices — POST / PUT / DELETE
-# ---------------------------------------------------------------------------
-
-@app.route("/api/offices", methods=["POST"])
-@admin_required
-def api_add_office():
-    data = request.get_json()
-    if not data.get("building_id") or not data.get("name"):
-        return jsonify({"error": "building_id and name are required"}), 400
-    try:
-        db = get_db()
-        cur = db.execute(
-            "INSERT INTO offices (building_id,name,department,floor,contact,description) VALUES (?,?,?,?,?,?)",
-            (
-                int(data["building_id"]),
-                data["name"],
-                data.get("department", ""),
-                int(data.get("floor", 1)),
-                data.get("contact", ""),
-                data.get("description", ""),
-            ),
-        )
-        db.commit()
-        office = dict(db.execute("SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id WHERE o.id=?", (cur.lastrowid,)).fetchone())
-        db.close()
-        return jsonify(office), 201
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/offices/<int:oid>", methods=["PUT"])
-@admin_required
-def api_update_office(oid):
-    data = request.get_json()
-    db = get_db()
-    existing = db.execute("SELECT * FROM offices WHERE id=?", (oid,)).fetchone()
-    if not existing:
-        db.close()
-        return jsonify({"error": "Not found"}), 404
-    fields  = ["building_id", "name", "short_code", "department", "floor", "contact", "description"]
-    updates = {f: data[f] for f in fields if f in data}
-    if updates:
-        set_clause = ", ".join(f"{k}=?" for k in updates)
-        db.execute(f"UPDATE offices SET {set_clause} WHERE id=?", (*updates.values(), oid))
-        db.commit()
-    office = dict(db.execute("SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id WHERE o.id=?", (oid,)).fetchone())
-    db.close()
-    return jsonify(office)
-
-
-@app.route("/api/offices/<int:oid>", methods=["DELETE"])
-@admin_required
-def api_delete_office(oid):
-    db = get_db()
-    db.execute("DELETE FROM offices WHERE id=?", (oid,))
-    db.commit()
-    db.close()
-    return jsonify({"deleted": True})
-
-
-# ---------------------------------------------------------------------------
-# Spaces — POST / PUT / DELETE
-# ---------------------------------------------------------------------------
 
 @app.route("/api/spaces", methods=["POST"])
 @admin_required
@@ -2744,7 +2670,7 @@ def api_update_space(sid):
     if not existing:
         db.close()
         return jsonify({"error": "Not found"}), 404
-    fields  = ["building_id", "name", "short_code", "space_type", "floor", "capacity", "description"]
+    fields = ["building_id", "name", "short_code", "space_type", "floor", "capacity", "description"]
     updates = {f: data[f] for f in fields if f in data}
     if updates:
         set_clause = ", ".join(f"{k}=?" for k in updates)
@@ -2764,10 +2690,137 @@ def api_delete_space(sid):
     db.close()
     return jsonify({"deleted": True})
 
-@app.route("/schedule", methods=["GET"])
-def schedule():
-    return render_template("schedule.html")
 
+@app.route("/api/offices", methods=["GET"])
+def api_offices():
+    building_id = request.args.get("building_id", type=int)
+    db = get_db()
+    if building_id:
+        offices = [dict(o) for o in db.execute(
+            "SELECT o.*, b.name as building_name FROM offices o LEFT JOIN buildings b ON o.building_id = b.id WHERE o.building_id=?",
+            (building_id,)
+        ).fetchall()]
+    else:
+        offices = [dict(o) for o in db.execute(
+            "SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id"
+        ).fetchall()]
+    db.close()
+    return jsonify(offices)
+
+
+@app.route("/api/offices", methods=["POST"])
+@admin_required
+def api_add_office():
+    data = request.get_json()
+    if not data.get("building_id") or not data.get("name"):
+        return jsonify({"error": "building_id and name are required"}), 400
+    try:
+        db = get_db()
+        cur = db.execute(
+            "INSERT INTO offices (building_id,name,department,floor,contact,description) VALUES (?,?,?,?,?,?)",
+            (
+                int(data["building_id"]),
+                data["name"],
+                data.get("department", ""),
+                int(data.get("floor", 1)),
+                data.get("contact", ""),
+                data.get("description", ""),
+            ),
+        )
+        db.commit()
+        office = dict(db.execute("SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id WHERE o.id=?", (cur.lastrowid,)).fetchone())
+        db.close()
+        return jsonify(office), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/offices/<int:oid>", methods=["PUT"])
+@admin_required
+def api_update_office(oid):
+    data = request.get_json()
+    db = get_db()
+    existing = db.execute("SELECT * FROM offices WHERE id=?", (oid,)).fetchone()
+    if not existing:
+        db.close()
+        return jsonify({"error": "Not found"}), 404
+    fields = ["building_id", "name", "short_code", "department", "floor", "contact", "description"]
+    updates = {f: data[f] for f in fields if f in data}
+    if updates:
+        set_clause = ", ".join(f"{k}=?" for k in updates)
+        db.execute(f"UPDATE offices SET {set_clause} WHERE id=?", (*updates.values(), oid))
+        db.commit()
+    office = dict(db.execute("SELECT o.*, b.name as building_name FROM offices o JOIN buildings b ON b.id=o.building_id WHERE o.id=?", (oid,)).fetchone())
+    db.close()
+    return jsonify(office)
+
+
+@app.route("/api/offices/<int:oid>", methods=["DELETE"])
+@admin_required
+def api_delete_office(oid):
+    db = get_db()
+    db.execute("DELETE FROM offices WHERE id=?", (oid,))
+    db.commit()
+    db.close()
+    return jsonify({"deleted": True})
+
+
+# Saved routes (admin-curated directions)
+@app.route("/api/routes", methods=["POST"])
+@admin_required
+def api_add_route():
+    data = request.get_json()
+    required = ["from_building_id", "to_building_id", "waypoints"]
+    if not all(k in data for k in required):
+        return jsonify({"error": "from_building_id, to_building_id and waypoints are required"}), 400
+    try:
+        db = get_db()
+        # Replace any existing route between the same buildings
+        existing = db.execute("""
+            SELECT id FROM directions
+            WHERE from_building_id=? AND to_building_id=?
+        """, (data["from_building_id"], data["to_building_id"])).fetchone()
+        if existing:
+            db.execute("DELETE FROM directions WHERE id=?", (existing["id"],))
+
+        cur = db.execute("""
+            INSERT INTO directions
+                (from_building_id, to_building_id, instruction, distance_meters, walk_minutes, landmarks)
+            VALUES (?,?,?,?,?,?)
+        """, (
+            data["from_building_id"],
+            data["to_building_id"],
+            data.get("instruction", "Follow the marked footpath."),
+            data.get("distance_meters", 0),
+            data.get("walk_minutes", 0),
+            data.get("landmarks", ""),
+        ))
+        direction_id = cur.lastrowid
+
+        for i, wp in enumerate(data["waypoints"]):
+            db.execute("""
+                INSERT INTO route_waypoints (direction_id, sequence, latitude, longitude)
+                VALUES (?,?,?,?)
+            """, (direction_id, i, wp["lat"], wp["lng"]))
+
+        db.commit()
+        db.close()
+        return jsonify({"success": True, "id": direction_id}), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/routes/<int:rid>", methods=["DELETE"])
+@admin_required
+def api_delete_route(rid):
+    db = get_db()
+    db.execute("DELETE FROM directions WHERE id=?", (rid,))
+    db.commit()
+    db.close()
+    return jsonify({"deleted": True})
+
+
+# Bookings
 @app.route("/api/booking/auth", methods=["POST"])
 def booking_auth():
     data = request.get_json() or {}
@@ -2776,9 +2829,11 @@ def booking_auth():
         return jsonify({"success": True})
     return jsonify({"success": False, "error": "Incorrect password"}), 401
 
+
 @app.route("/api/booking/status", methods=["GET"])
 def booking_status():
     return jsonify({"authenticated": bool(session.get('booking_authenticated'))})
+
 
 @app.route("/api/bookings", methods=["POST"])
 @booking_required
@@ -2804,8 +2859,7 @@ def add_bookings():
     try:
         db = get_db()
 
-        # ---- Conflict check ----
-        # Two bookings overlap if: existing.start < new.end AND existing.end > new.start
+        # Conflict check: two bookings overlap if existing.start < new.end AND existing.end > new.start
         if space_id:
             conflict = db.execute(
                 """
@@ -2879,25 +2933,22 @@ def delete_booking(bid):
     db.commit()
     db.close()
     return jsonify({"success": "Booking deleted successfully"})
-#--------------------------------------------------------------------------
-# Route finder using A* Search
-#--------------------------------------------------------------------------
 
-# Get all nodes — used to render them on the admin map
+
+# Path network (admin): nodes and edges used by A*
 @app.route("/api/path/nodes", methods=["GET"])
 @admin_required
 def get_path_nodes():
     db = get_db()
     nodes = [dict(n) for n in db.execute("""
-        SELECT n.*, b.name as building_name 
-        FROM path_nodes n 
+        SELECT n.*, b.name as building_name
+        FROM path_nodes n
         LEFT JOIN buildings b ON b.id = n.building_id
     """).fetchall()]
     db.close()
     return jsonify(nodes)
 
 
-# Add a new node — called when admin clicks on the map
 @app.route("/api/path/nodes", methods=["POST"])
 @admin_required
 def add_path_node():
@@ -2919,24 +2970,22 @@ def add_path_node():
     return jsonify(node), 201
 
 
-# Delete a node — removes the node and all its edges (CASCADE handles edges)
 @app.route("/api/path/nodes/<int:nid>", methods=["DELETE"])
 @admin_required
 def delete_path_node(nid):
     db = get_db()
-    db.execute("DELETE FROM path_nodes WHERE id=?", (nid,))
+    db.execute("DELETE FROM path_nodes WHERE id=?", (nid,))  # edges are removed by ON DELETE CASCADE
     db.commit()
     db.close()
     return jsonify({"deleted": True})
 
 
-# Get all edges — used to draw connections on the admin map
 @app.route("/api/path/edges", methods=["GET"])
 @admin_required
 def get_path_edges():
     db = get_db()
     edges = [dict(e) for e in db.execute("""
-        SELECT e.*, 
+        SELECT e.*,
                fn.latitude as from_lat, fn.longitude as from_lng,
                tn.latitude as to_lat,   tn.longitude as to_lng
         FROM path_edges e
@@ -2947,25 +2996,19 @@ def get_path_edges():
     return jsonify(edges)
 
 
-# Add a new edge — called when admin connects two nodes
 @app.route("/api/path/edges", methods=["POST"])
 @admin_required
 def add_path_edge():
     data = request.get_json()
     from_id = int(data["from_node_id"])
-    to_id   = int(data["to_node_id"])
+    to_id = int(data["to_node_id"])
 
-    # Calculate distance automatically using Haversine
-    # This becomes the edge weight — the g cost in A*
+    # The edge weight (the g cost in A*) is the Haversine distance between its nodes
     db = get_db()
     fn = db.execute("SELECT * FROM path_nodes WHERE id=?", (from_id,)).fetchone()
     tn = db.execute("SELECT * FROM path_nodes WHERE id=?", (to_id,)).fetchone()
 
-    lat1, lon1 = math.radians(fn["latitude"]),  math.radians(fn["longitude"])
-    lat2, lon2 = math.radians(tn["latitude"]),  math.radians(tn["longitude"])
-    dlat, dlon = lat2-lat1, lon2-lon1
-    a = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
-    distance = round(6371000 * 2 * math.asin(math.sqrt(a)), 2)
+    distance = round(haversine_distance(fn["latitude"], fn["longitude"], tn["latitude"], tn["longitude"]), 2)
 
     cur = db.execute(
         "INSERT INTO path_edges (from_node_id, to_node_id, distance_meters) VALUES (?,?,?)",
@@ -2977,7 +3020,6 @@ def add_path_edge():
     return jsonify(edge), 201
 
 
-# Delete an edge
 @app.route("/api/path/edges/<int:eid>", methods=["DELETE"])
 @admin_required
 def delete_path_edge(eid):
@@ -2987,150 +3029,385 @@ def delete_path_edge(eid):
     db.close()
     return jsonify({"deleted": True})
 
-# ---------------------------------------------------------------------------
-# A* search
-#----------------------------------------------------------------------------
 
-def astar(db, from_building_id, to_building_id):
+# A* search
+MAX_SNAP_METERS = 250
+
+
+def get_building_node(db, building_id):
+    """The path node that represents a building in the graph (its 'door')."""
+    return db.execute(
+        "SELECT * FROM path_nodes WHERE building_id=? AND node_type='building'",
+        (building_id,)
+    ).fetchone()
+
+
+def nearest_path_node(db, lat, lng, max_distance=None):
     """
-    A* pathfinding between two buildings.
-    
-    Theory recap:
+    Closest *connected* path node to a GPS point, or None.
+
+    Only nodes that have at least one walkable edge are considered. An isolated
+    node can never be part of a route, so snapping to it would make A* fail.
+    """
+    rows = db.execute("""
+        SELECT * FROM path_nodes
+        WHERE id IN (
+            SELECT from_node_id FROM path_edges WHERE walkable=1
+            UNION
+            SELECT to_node_id   FROM path_edges WHERE walkable=1
+        )
+    """).fetchall()
+
+    best, best_distance = None, float("inf")
+    for row in rows:
+        d = haversine_distance(lat, lng, row["latitude"], row["longitude"])
+        if d < best_distance:
+            best, best_distance = row, d
+
+    if best is None:
+        return None
+    if max_distance is not None and best_distance > max_distance:
+        return None
+    return best
+
+
+def astar_nodes(db, start_id, end_id):
+    """
+    A* pathfinding between two path NODES (by node id).
+
     - f(n) = g(n) + h(n)
     - g(n) = actual distance from start to node n
-    - h(n) = heuristic — straight line distance from n to destination
-    - We always expand the node with lowest f first (priority queue)
+    - h(n) = heuristic: straight line (Haversine) distance from n to the destination
+    - The node with the lowest f is always expanded first (priority queue)
+
+    Returns the ordered list of nodes to walk through. Every waypoint carries
+    the node id and name as well as lat/lng, because the AR view needs to know
+    which node is "next" (extra keys are harmless to the map, which only reads
+    lat/lng).
     """
-    import heapq
-
-    # ── Find start and end nodes ──────────────────────────────
-    # In graph theory terms, find the source vertex and target vertex
-    start = db.execute(
-        "SELECT * FROM path_nodes WHERE building_id=? AND node_type='building'",
-        (from_building_id,)
-    ).fetchone()
-
-    end = db.execute(
-        "SELECT * FROM path_nodes WHERE building_id=? AND node_type='building'",
-        (to_building_id,)
-    ).fetchone()
-
-    if not start or not end:
-        return None  # No nodes mapped for these buildings yet
-
-    start_id = start["id"]
-    end_id   = end["id"]
-
-    # ── Load the entire graph into memory ─────────────────────
-    # adjacency list: graph[node_id] = [(neighbour_id, distance), ...]
-    # This is the edge set E represented efficiently for traversal
+    # Load the whole graph into memory as an adjacency list:
+    # graph[node_id] = [(neighbour_id, distance), ...]
     all_nodes = {n["id"]: dict(n) for n in db.execute("SELECT * FROM path_nodes").fetchall()}
-    all_edges = db.execute("SELECT * FROM path_edges WHERE walkable=1").fetchall()
+    if start_id not in all_nodes or end_id not in all_nodes:
+        return None
 
     graph = {}
-    for e in all_edges:
-        # Only add edge if both nodes actually exist
+    for e in db.execute("SELECT * FROM path_edges WHERE walkable=1").fetchall():
         if e["from_node_id"] in all_nodes and e["to_node_id"] in all_nodes:
             graph.setdefault(e["from_node_id"], []).append((e["to_node_id"], e["distance_meters"]))
-            graph.setdefault(e["to_node_id"],   []).append((e["from_node_id"], e["distance_meters"]))
+            graph.setdefault(e["to_node_id"], []).append((e["from_node_id"], e["distance_meters"]))
 
-    # ── Heuristic function h(n) ───────────────────────────────
-    # Straight line distance from node n to the destination
-    # This is admissible because you can never walk less than straight line
+    # Admissible heuristic: you can never walk less than a straight line
+    goal = all_nodes[end_id]
+
     def heuristic(node_id):
-        if node_id not in all_nodes:
-            return float('inf')  # unknown node = infinite cost, A* will avoid it
-        
-        n    = all_nodes[node_id]
-        lat1 = math.radians(n["latitude"])
-        lon1 = math.radians(n["longitude"])
-        lat2 = math.radians(all_nodes[end_id]["latitude"])
-        lon2 = math.radians(all_nodes[end_id]["longitude"])
-        dlat, dlon = lat2-lat1, lon2-lon1
-        a = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
-        return 6371000 * 2 * math.asin(math.sqrt(a))
+        n = all_nodes[node_id]
+        return haversine_distance(n["latitude"], n["longitude"], goal["latitude"], goal["longitude"])
 
-    # ── A* initialization ─────────────────────────────────────
-    # open_set is the priority queue — always gives lowest f node next
-    # Each entry: (f_score, g_score, node_id)
+    # open_set entries are (f_score, g_score, node_id)
     open_set = [(heuristic(start_id), 0, start_id)]
+    g_score = {start_id: 0}   # best known distance from start to each node
+    came_from = {}            # used to rebuild the path
+    closed_set = set()        # nodes already fully evaluated
 
-    # g_score[n] = best known actual distance from start to n
-    # Starts as infinity for all nodes except the start
-    g_score = {start_id: 0}
-
-    # came_from[n] = which node we came from to reach n
-    # Used to reconstruct the path at the end
-    came_from = {}
-
-    # closed_set = nodes fully evaluated, don't revisit
-    closed_set = set()
-
-    # ── Main A* loop ──────────────────────────────────────────
     while open_set:
-        # Pop the node with lowest f = g + h
-        # This is the key difference from Dijkstra — we're guided toward the goal
         f, g, current = heapq.heappop(open_set)
 
-        # Skip if already evaluated
         if current in closed_set:
             continue
         closed_set.add(current)
 
-        # ── Goal check ────────────────────────────────────────
-        # If we reached the destination, reconstruct and return the path
         if current == end_id:
             path = []
             while current in came_from:
                 path.append(current)
                 current = came_from[current]
             path.append(start_id)
-            path.reverse()  # path was built backwards, reverse it
+            path.reverse()  # the path was built backwards
 
-            # Convert node IDs to coordinates for the map
             waypoints = [
-                {"lat": all_nodes[n]["latitude"], "lng": all_nodes[n]["longitude"]}
+                {
+                    "lat": all_nodes[n]["latitude"],
+                    "lng": all_nodes[n]["longitude"],
+                    "id": n,
+                    "name": all_nodes[n]["name"] or "",
+                }
                 for n in path
             ]
             total_distance = g_score[end_id]
             return {
                 "waypoints": waypoints,
                 "distance_meters": round(total_distance),
-                "walk_minutes":    round(total_distance / 80)
+                "walk_minutes": round(total_distance / WALK_METERS_PER_MINUTE)
             }
 
-        # ── Expand neighbours ─────────────────────────────────
-        # For each node connected to current by an edge
         for neighbour_id, edge_weight in graph.get(current, []):
             if neighbour_id in closed_set:
                 continue
 
-            # Tentative g — what would the distance be if we go through current?
             tentative_g = g + edge_weight
 
-            # Only update if this path to neighbour is better than what we knew
+            # Only update if this path to the neighbour is better than what we knew
             if tentative_g < g_score.get(neighbour_id, float('inf')):
                 came_from[neighbour_id] = current
-                g_score[neighbour_id]   = tentative_g
+                g_score[neighbour_id] = tentative_g
+                heapq.heappush(open_set, (tentative_g + heuristic(neighbour_id), tentative_g, neighbour_id))
 
-                # f = g + h
-                # h pulls us toward the goal — nodes closer to destination get lower f
-                f_score = tentative_g + heuristic(neighbour_id)
-                heapq.heappush(open_set, (f_score, tentative_g, neighbour_id))
-
-    # No path found — the graph might not be fully connected
+    # No path found: the graph might not be fully connected
     return None
 
-# ---------------------------------------------------------------------------
-# Activity feed 
-# ---------------------------------------------------------------------------
 
+def astar(db, from_building_id, to_building_id):
+    """A* between two buildings."""
+    start = get_building_node(db, from_building_id)
+    end = get_building_node(db, to_building_id)
+
+    if not start or not end:
+        return None  # No nodes mapped for these buildings yet
+
+    return astar_nodes(db, start["id"], end["id"])
+
+
+def astar_from_point(db, lat, lng, to_building_id):
+    """
+    A* from an arbitrary GPS point (the user's live location) to a building.
+
+    The user is not standing on a node, so we first snap them to the nearest
+    connected path node, then run normal A* from that node. The snap distance
+    is added to the total so the distance shown to the user stays honest.
+    Returns None if the point is too far from the network or no path exists.
+    """
+    end = get_building_node(db, to_building_id)
+    if not end:
+        return None
+
+    start = nearest_path_node(db, lat, lng, max_distance=MAX_SNAP_METERS)
+    if not start:
+        return None
+
+    result = astar_nodes(db, start["id"], end["id"])
+    if not result:
+        return None
+
+    snap = haversine_distance(lat, lng, start["latitude"], start["longitude"])
+    result["snap_distance_meters"] = round(snap)
+    result["distance_meters"] += round(snap)
+    result["walk_minutes"] = round(result["distance_meters"] / WALK_METERS_PER_MINUTE)
+    return result
+
+
+# Turn-by-turn directions
+LANDMARK_RADIUS_METERS = 40
+STRAIGHT_THRESHOLD_DEGREES = 20
+MIN_SEGMENT_METERS = 3
+
+TURN_LABELS = {
+    "slight_left": "Bear left",
+    "left": "Turn left",
+    "sharp_left": "Turn sharp left",
+    "slight_right": "Bear right",
+    "right": "Turn right",
+    "sharp_right": "Turn sharp right",
+}
+
+
+def bearing_degrees(lat1, lon1, lat2, lon2):
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    delta_lon = math.radians(lon2 - lon1)
+    y = math.sin(delta_lon) * math.cos(phi2)
+    x = (math.cos(phi1) * math.sin(phi2)
+         - math.sin(phi1) * math.cos(phi2) * math.cos(delta_lon))
+    return (math.degrees(math.atan2(y, x)) + 360) % 360
+
+
+def classify_turn(previous_bearing, next_bearing):
+    delta = (next_bearing - previous_bearing + 540) % 360 - 180
+    magnitude = abs(delta)
+    if magnitude < STRAIGHT_THRESHOLD_DEGREES:
+        return "straight"
+    side = "right" if delta > 0 else "left"
+    if magnitude < 60:
+        return f"slight_{side}"
+    if magnitude < 120:
+        return side
+    return f"sharp_{side}"
+
+
+def get_reference_points(db):
+    """Named places used to describe turns: every building plus landmark path nodes."""
+    points = [
+        {"name": row["name"], "latitude": row["latitude"], "longitude": row["longitude"]}
+        for row in db.execute("SELECT name, latitude, longitude FROM buildings").fetchall()
+    ]
+    points += [
+        {"name": row["name"], "latitude": row["latitude"], "longitude": row["longitude"]}
+        for row in db.execute("""
+            SELECT name, latitude, longitude FROM path_nodes
+            WHERE node_type = 'landmark' AND name IS NOT NULL AND name != ''
+        """).fetchall()
+    ]
+    return points
+
+
+def nearest_reference(points, lat, lng, exclude=(), radius=LANDMARK_RADIUS_METERS):
+    best, best_distance = None, radius
+    for point in points:
+        if point["name"] in exclude:
+            continue
+        distance = haversine_distance(lat, lng, point["latitude"], point["longitude"])
+        if distance <= best_distance:
+            best, best_distance = point, distance
+    return best
+
+
+def build_turn_by_turn(waypoints, destination_name, db, start_name=None):
+    """
+    Converts an ordered list of {lat, lng} waypoints into turn-by-turn steps.
+    Each step is the instruction at a point plus the distance walked until the
+    next step. The last step is the arrival.
+    """
+    points = []
+    for w in waypoints:
+        lat, lng = w.get("lat", w.get("latitude")), w.get("lng", w.get("longitude"))
+        if points and haversine_distance(points[-1][0], points[-1][1], lat, lng) < MIN_SEGMENT_METERS:
+            continue
+        points.append((lat, lng))
+
+    if len(points) < 2:
+        return []
+
+    references = get_reference_points(db)
+    exclude = {name for name in (destination_name, start_name) if name}
+    last = len(points) - 1
+
+    bearings = [bearing_degrees(*points[i], *points[i + 1]) for i in range(last)]
+    lengths = [haversine_distance(*points[i], *points[i + 1]) for i in range(last)]
+
+    turn_indexes = [0]
+    for i in range(1, last):
+        if classify_turn(bearings[i - 1], bearings[i]) != "straight":
+            turn_indexes.append(i)
+    turn_indexes.append(last)
+
+    steps = []
+    for k in range(len(turn_indexes) - 1):
+        a, b = turn_indexes[k], turn_indexes[k + 1]
+        leg_distance = round(sum(lengths[a:b]))
+
+        if k == 0:
+            maneuver = "depart"
+            if b == last:
+                target = destination_name
+            else:
+                near_end = nearest_reference(references, *points[b], exclude=exclude)
+                target = near_end["name"] if near_end else None
+            text = "Go straight" + (f" toward {target}" if target else "")
+        else:
+            maneuver = classify_turn(bearings[a - 1], bearings[a])
+            near = nearest_reference(references, *points[a], exclude=exclude)
+            text = TURN_LABELS[maneuver] + (f" at {near['name']}" if near else "")
+
+        note = None
+        if leg_distance >= 100:
+            for j in range(a + 1, b):
+                passed = nearest_reference(references, *points[j], exclude=exclude)
+                if not passed:
+                    continue
+                if haversine_distance(*points[j], passed["latitude"], passed["longitude"]) < 10:
+                    note = f"Pass {passed['name']}"
+                    break
+                to_landmark = bearing_degrees(*points[j], passed["latitude"], passed["longitude"])
+                delta = (to_landmark - bearings[j] + 540) % 360 - 180
+                if 20 < abs(delta) < 160:
+                    note = f"Pass {passed['name']} on your {'right' if delta > 0 else 'left'}"
+                    break
+
+        steps.append({
+            "maneuver": maneuver,
+            "instruction": text,
+            "note": note,
+            "distance_m": leg_distance,
+            "lat": points[a][0],
+            "lng": points[a][1],
+        })
+
+    steps.append({
+        "maneuver": "arrive",
+        "instruction": f"Arrive at {destination_name}",
+        "note": None,
+        "distance_m": 0,
+        "lat": points[last][0],
+        "lng": points[last][1],
+    })
+    return steps
+
+
+@app.route("/api/directions/from-point", methods=["GET"])
+def api_directions_from_point():
+    """Route from the user's GPS position to a building (used by map + AR)."""
+    lat = request.args.get("lat", type=float)
+    lng = request.args.get("lng", type=float)
+    to_id = request.args.get("to", type=int)
+
+    if lat is None or lng is None or not to_id:
+        return jsonify({"error": "Provide lat, lng and to (building id)"}), 400
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return jsonify({"error": "lat/lng out of range"}), 400
+
+    db = get_db()
+    to = db.execute("SELECT * FROM buildings WHERE id=?", (to_id,)).fetchone()
+    if not to:
+        db.close()
+        return jsonify({"error": "Building not found"}), 404
+
+    try:
+        result = astar_from_point(db, lat, lng, to_id)
+    except Exception as e:
+        print(f"A* from-point error: {e}")
+        result = None
+
+    start = {"lat": lat, "lng": lng}
+    if result:
+        steps = build_turn_by_turn([start] + result["waypoints"], to["name"], db)
+    else:
+        steps = build_turn_by_turn(
+            [start, {"lat": to["latitude"], "lng": to["longitude"]}], to["name"], db
+        )
+    db.close()
+
+    if result:
+        return jsonify({
+            "to": dict(to),
+            "waypoints": result["waypoints"],
+            "distance_meters": result["distance_meters"],
+            "walk_minutes": result["walk_minutes"],
+            "snap_distance_meters": result["snap_distance_meters"],
+            "instruction": f"Follow the highlighted path to {to['name']}.",
+            "steps": steps,
+            "method": "astar",
+        })
+
+    # Fallback: no mapped path (or the user is far from the network)
+    distance_m = round(haversine_distance(lat, lng, to["latitude"], to["longitude"]))
+    return jsonify({
+        "to": dict(to),
+        "waypoints": [],
+        "distance_meters": distance_m,
+        "walk_minutes": max(1, round(distance_m / WALK_METERS_PER_MINUTE)),
+        "snap_distance_meters": None,
+        "instruction": f"No mapped path found. Head straight toward {to['name']}.",
+        "steps": steps,
+        "method": "straight_line",
+    })
+
+
+# Activity feed
 @app.route("/api/activity", methods=["GET"])
 def api_activity():
     db = get_db()
     items = []
 
-    # Last 4 buildings added/updated
+    # Last 4 buildings added
     for b in db.execute("SELECT name, created_at FROM buildings ORDER BY created_at DESC LIMIT 4").fetchall():
         items.append({"type": "building", "text": f"{b['name']} added", "time": b["created_at"]})
 
@@ -3142,14 +3419,10 @@ def api_activity():
     for s in db.execute("SELECT s.name, b.name as bname, s.created_at FROM spaces s JOIN buildings b ON b.id=s.building_id ORDER BY s.created_at DESC LIMIT 3").fetchall():
         items.append({"type": "space", "text": f"{s['name']} added to {s['bname']}", "time": s["created_at"]})
 
-    # Sort all by time desc
     items.sort(key=lambda x: x["time"] or "", reverse=True)
     db.close()
     return jsonify(items[:10])
 
-@app.route('/ar')
-def ar_view():
-    return render_template('ar.html')
 
 if __name__ == "__main__":
     init_db()

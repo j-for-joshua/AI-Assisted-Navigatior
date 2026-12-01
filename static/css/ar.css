@@ -48,3 +48,90 @@
   color: #ffffffb3;
   margin-top: 2px;
 }
+
+.ar-target-next {
+  font-family: var(--font-body);
+  font-size: .78rem;
+  font-weight: 600;
+  color: #86efac;
+  margin-top: 4px;
+}
+
+.ar-target-next:empty {
+  display: none;
+}
+
+/* Short messages such as "Route updated" or "You have arrived" */
+.ar-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 12%;
+  transform: translateX(-50%);
+  z-index: 999;
+  max-width: 86vw;
+  padding: .75rem 1.25rem;
+  background: rgba(15, 23, 42, .88);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  color: #ffffff;
+  font-family: var(--font-body);
+  font-size: .9rem;
+  font-weight: 600;
+  text-align: center;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+
+.ar-banner[hidden] {
+  display: none;
+}
+
+.ar-banner.ar-banner-success {
+  background: rgba(22, 163, 74, .92);
+}
+
+/* Only appears on phones that need a tap before the compass can be used (iPhone) */
+.ar-start-btn {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 999;
+  padding: 14px 24px;
+  font-family: var(--font-body);
+  font-size: 16px;
+  font-weight: 600;
+  color: #ffffff;
+  background: rgba(15, 23, 42, .9);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.ar-start-btn[hidden] {
+  display: none;
+}
+
+/* ?debug=1 overlay: lets you check the logic even if the camera feed is poor */
+.ar-debug {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  z-index: 999;
+  margin: 0;
+  padding: 8px 10px;
+  max-width: 92vw;
+  background: rgba(0, 0, 0, .72);
+  border-radius: 8px;
+  color: #a7f3d0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
+.ar-debug[hidden] {
+  display: none;
+}

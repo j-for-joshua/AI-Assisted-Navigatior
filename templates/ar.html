@@ -8,15 +8,21 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='css/ar.css') }}" />
   <script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
   <script src="https://raw.githack.com/AR-js-org/AR.js/master/aframe/build/aframe-ar.js"></script>
+  <script src="{{ url_for('static', filename='js/ar-nav.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/ar-components.js') }}"></script>
 </head>
 <body style="margin:0;overflow:hidden;background:#000;">
   <div class="ar-hud">
     <button class="ar-back-btn" id="arBack">✕ Exit AR</button>
     <div class="ar-target-info">
       <div class="ar-target-name" id="arTargetName">Loading…</div>
-      <div class="ar-target-dist" id="arTargetDist">— m away</div>
+      <div class="ar-target-dist" id="arTargetDist">Locating you…</div>
+      <div class="ar-target-next" id="arNextLine"></div>
     </div>
   </div>
+
+  <div class="ar-banner" id="arBanner" hidden></div>
+  <pre class="ar-debug" id="arDebug" hidden></pre>
 
   <a-scene
     vr-mode-ui="enabled: false"
@@ -24,13 +30,35 @@
     arjs="sourceType: webcam; videoTexture: true; debugUIEnabled: false;"
   >
     <a-camera gps-new-camera="gpsMinDistance: 5"></a-camera>
+
+    <!-- Destination pin (the building's map icon) -->
     <a-entity id="arDestMarker"></a-entity>
+
+    <!-- Beacon on the next path node. Rebuilt every time the user reaches a node -->
+    <a-entity id="arNodeBeacon"></a-entity>
+
+    <!-- Ground arrow that points at the next node. Placed in front of the camera every frame -->
+    <a-entity id="arArrow" nav-arrow visible="false">
+      <a-entity
+        geometry="primitive: cylinder; radius: 0.09; height: 0.9"
+        material="color: #22c55e; shader: flat; opacity: 0.95"
+        rotation="-90 0 0"
+        position="0 0 0.25"
+      ></a-entity>
+      <a-entity
+        geometry="primitive: cone; radiusBottom: 0.28; radiusTop: 0; height: 0.55"
+        material="color: #22c55e; shader: flat; opacity: 0.95"
+        rotation="-90 0 0"
+        position="0 0 -0.47"
+      ></a-entity>
+    </a-entity>
   </a-scene>
 
   <script>
-    const BUILDING_ID = new URLSearchParams(window.location.search).get('id');
+    // Values the (static) JavaScript file cannot know on its own
+    const ICON_BASE = "{{ url_for('static', filename='icons/') }}";
   </script>
-  <button id="arStart" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999;padding:14px 24px;font-size:16px;">Start AR</button>
+  <button id="arStart" class="ar-start-btn" hidden>Start AR</button>
   <script src="{{ url_for('static', filename='js/ar.js') }}" defer></script>
 </body>
 </html>

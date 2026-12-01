@@ -64,8 +64,13 @@
       <input type="text" id="sidebarSearch" class="search-input" placeholder="Search for a Building"/>
       <div class="search-dropdown" id="searchDropdown"></div>
     </div>
+    <button class="rest-point-toggle" id="restPointToggle" type="button" hidden></button>
     <div id="map"></div>
   </div>
+
+  <button class="ar-camera-btn" id="arCameraBtn" type="button" aria-label="Start AR navigation" title="Start AR navigation" hidden>
+    <img src="{{ url_for('static', filename='icons/camera.svg') }}" alt="" width="24" height="24" />
+  </button>
 
   <!-- Detail Panel -->
   <div class="detail-panel" id="detailPanel" hidden>
@@ -101,6 +106,20 @@
       <button class="btn-secondary" id="detailShareBtn">Copy Coordinates</button>
     </div>
   </div> 
+  <div class="directions-panel" id="directionsPanel" hidden
+       style="position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 190;">
+    <div class="directions-header" id="directionsHeader">
+      <div class="directions-title" id="directionsTitle"></div>
+      <div class="directions-summary" id="directionsSummary"></div>
+      <button class="directions-close" id="directionsClose" type="button" aria-label="Close directions">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <ol class="directions-list" id="directionsList"></ol>
+  </div>
   <div class="step-counter" id="stepCounter" style="display:none;">
     <div class="step-counter-header">
       <span>Approx. Steps</span> 
@@ -113,7 +132,8 @@
     const BUILDINGS    = {{ buildings | tojson }};
     const HIGHLIGHT_ID = {{ highlight_id | tojson }};
   </script>
-  <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyCED3fpvbp816zdBXugtHt8TLs8-u7Y3XQ&libraries=marker&v=beta&callback=initMap&loading=async" defer></script>
+  <script src="{{ url_for('static', filename='js/navigation.js') }}" defer></script>
   <script src="{{ url_for('static', filename='js/map.js') }}" defer></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyCED3fpvbp816zdBXugtHt8TLs8-u7Y3XQ&libraries=marker&v=beta&callback=initMap&loading=async" defer></script>
 </body>
 </html>
