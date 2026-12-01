@@ -3202,10 +3202,10 @@ STRAIGHT_THRESHOLD_DEGREES = 20
 MIN_SEGMENT_METERS = 3
 
 TURN_LABELS = {
-    "slight_left": "Bear left",
+    "slight_left": "Take a slight left",
     "left": "Turn left",
     "sharp_left": "Turn sharp left",
-    "slight_right": "Bear right",
+    "slight_right": "Take a slight right",
     "right": "Turn right",
     "sharp_right": "Turn sharp right",
 }
